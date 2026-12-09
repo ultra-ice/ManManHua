@@ -1,7 +1,24 @@
+/**
+ * 瓜子漫画 Venera 漫画源
+ * ------------------------------------------------------------------
+ * 站点：https://www.guazimanhua.com/
+ * 依据：《瓜子漫画网站解析报告》（同目录 ../瓜子漫画网站解析报告.md）
+ *
+ * 站点特征：
+ *  - 全站服务端渲染，列表 / 详情 / 章节图片均直接写在 HTML 中，无需执行 JS；
+ *  - 章节图片为 <img src="..."> 直链（img.guazicdn.com），无加密/Base64/二次接口；
+ *  - 图片 CDN 实测不强制 Referer，但保留 Referer/UA 以降低未来风控影响；
+ *  - 章节目录在站点为「最新在前」，本源在 loadInfo 中反转为「旧 → 新」；
+ *  - 登录为表单 POST /login.php，失败仍返回 200，需解析 .form-alert.error 文案。
+ *
+ * 注意：标注「待实测」的位置请在 Venera 真机/调试器中用有效账号或真实章节复核。
+ * ------------------------------------------------------------------
+ */
 class GuazimanhuaSource extends ComicSource {
   name = "瓜子漫画";
   key = "guazimanhua";
-  version = "1.0.2";
+  version = "1.0.0";
+  // 依据 VeneraNext 编写指南显式填写；旧版 Venera 实测通过后可下调。
   minAppVersion = "1.16.0";
   url = "https://cdn.jsdelivr.net/gh/ultra-ice/ManManHua@main/sources/guazimanhua.js";
   baseUrl = "https://www.guazimanhua.com";
@@ -14,58 +31,55 @@ class GuazimanhuaSource extends ComicSource {
   };
 
   /* ============================================================
-   * 通用工具方法
+   * 通用工具方法（原型方法，回调里通过 this 调用）
    * ============================================================ */
 
-  _str(v) {
-    if (v === undefined || v === null) return "";
-    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-      return String(v);
-    }
-    return "";
-  }
-
+  /** GET 并校验状态码，返回 body 字符串 */
   async _get(path) {
-    const rawPath = this._str(path);
-    const url = rawPath.indexOf("http://") === 0 || rawPath.indexOf("https://") === 0
-      ? rawPath
-      : this.baseUrl + (rawPath ? (rawPath.charAt(0) === "/" ? rawPath : "/" + rawPath) : "/");
+    const url = String(path || "").startsWith("http")
+      ? String(path)
+      : this.baseUrl + String(path || "/");
     const res = await Network.get(url, this.headers);
     if (!res || res.status !== 200) {
       throw new Error("HTTP " + (res ? res.status : "null") + " @ " + url);
     }
-    return this._str(res.body);
+    return res.body || "";
   }
 
+  /** 安全读取节点文本 */
   _text(el) {
     if (!el || typeof el.text === "undefined" || el.text === null) return "";
-    return this._str(el.text).trim();
+    return String(el.text).trim();
   }
 
+  /** 安全读取节点属性（Venera 用 attributes 而非 getAttribute） */
   _attr(el, name) {
     if (!el || !el.attributes) return "";
     const v = el.attributes[name];
-    return this._str(v);
+    return v === undefined || v === null ? "" : String(v);
   }
 
+  /** 相对路径转绝对 URL */
   _abs(href) {
-    const h = this._str(href).trim();
+    const h = String(href || "").trim();
     if (!h) return "";
     if (h.indexOf("http://") === 0 || h.indexOf("https://") === 0) return h;
     if (h.indexOf("//") === 0) return "https:" + h;
     return this.baseUrl + (h.charAt(0) === "/" ? h : "/" + h);
   }
 
+  /** 从 /comic.php?id=123 或 /chapter.php?id=123 中提取数字 ID */
   _idFromHref(href, kind) {
-    const h = this._str(href);
+    const h = String(href || "");
     const m = h.match(new RegExp(kind + "\\.php\\?id=(\\d+)"));
     return m ? m[1] : "";
   }
 
+  /** 解析 "cid=25&sort=hits" 形式的参数串，带容错 */
   _parseParams(str) {
     const out = {};
-    if (typeof str !== "string") return out;
-    const pairs = str.split("&");
+    const s = String(str || "");
+    const pairs = s.split("&");
     for (const pair of pairs) {
       if (!pair) continue;
       const i = pair.indexOf("=");
@@ -76,61 +90,58 @@ class GuazimanhuaSource extends ComicSource {
         k = decodeURIComponent(k);
         v = decodeURIComponent(v);
       } catch (e) {
-        // 保留原值
+        // 非法百分号编码时保留原值
       }
-      if (k) out[k] = v;
+      out[k] = v;
     }
     return out;
   }
 
+  /** 对象转查询串（自动编码，空值跳过） */
   _query(params) {
     const parts = [];
-    if (!params || typeof params !== "object") return "";
     for (const k in params) {
-      const v = this._str(params[k]);
-      if (!v) continue;
-      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(v));
+      const v = params[k];
+      if (v === undefined || v === null || v === "") continue;
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(v)));
     }
     return parts.length ? "?" + parts.join("&") : "";
   }
 
+  /**
+   * 将 Venera 筛选项（"值-显示名" 字符串数组）合并到参数对象。
+   * 例："sort=daily-今日热门" -> {sort: "daily"}；"-默认" 忽略。
+   */
   _applyOptions(params, options) {
-    if (!options || !params || typeof params !== "object") return;
+    if (!options) return;
     const list = Array.isArray(options) ? options : [options];
     for (const item of list) {
-      if (typeof item !== "string") continue;
-      const dash = item.indexOf("-");
-      const frag = dash > 0 ? item.slice(0, dash) : item;
+      if (!item) continue;
+      const s = String(item);
+      const dash = s.indexOf("-");
+      const frag = dash > 0 ? s.slice(0, dash) : s;
       if (!frag) continue;
       const parsed = this._parseParams(frag);
-      for (const k in parsed) {
-        params[k] = parsed[k];
-      }
+      for (const k in parsed) params[k] = parsed[k];
     }
   }
 
-  _maxPage(doc, selector, currentPage) {
+  /** 从分页容器读取最大页码；没有数字页码时返回 1 */
+  _maxPage(doc, selector) {
     const links = doc.querySelectorAll(selector + " a");
     let max = 1;
-    let hasNextLink = false;
-    if (links) {
-      for (const a of links) {
-        const t = this._text(a);
-        if (/^\d+$/.test(t)) {
-          const n = parseInt(t, 10);
-          if (n > max) max = n;
-        } else if (t === ">" || t === "下一页" || /next/i.test(this._attr(a, "class"))) {
-          hasNextLink = true;
-        }
+    if (!links) return max;
+    for (const a of links) {
+      const t = this._text(a);
+      if (/^\d+$/.test(t)) {
+        const n = parseInt(t, 10);
+        if (n > max) max = n;
       }
     }
-    const p = Math.max(1, Number(currentPage) || 1);
-    if (hasNextLink && p >= max) {
-      return p + 1;
-    }
-    return Math.max(max, p);
+    return max;
   }
 
+  /** 解析分类/搜索卡片 article.card */
   _parseCard(el) {
     if (!el) return null;
     const a = el.querySelector("a.cover-wrap") || el.querySelector("a");
@@ -142,16 +153,16 @@ class GuazimanhuaSource extends ComicSource {
     const cover = this._abs(this._attr(img, "src"));
     const tags = [];
     if (genre) tags.push(genre);
-    const title = this._text(titleEl) || this._attr(img, "alt").replace(/漫画封面$/, "");
     return new Comic({
       id: id,
-      title: title,
+      title: this._text(titleEl) || this._attr(img, "alt").replace(/漫画封面$/, ""),
       cover: cover,
       subtitle: this._text(el.querySelector(".meta")),
       tags: tags
     });
   }
 
+  /** 解析更新页文章 article.timeline-item（桌面） */
   _parseUpdate(el) {
     if (!el) return null;
     const card = el.querySelector(".update-card") || el;
@@ -162,6 +173,7 @@ class GuazimanhuaSource extends ComicSource {
     const img = card.querySelector("img");
     const titleEl = card.querySelector(".title-line h2 a") || card.querySelector("h2 a");
     const chapterA = card.querySelector(".chapter-row a");
+    const chapterId = this._idFromHref(this._attr(chapterA, "href"), "chapter");
     const chapterName = this._text(chapterA);
     const time = this._text(card.querySelector(".update-time"));
     const tagEls = card.querySelectorAll(".chapter-row a.tag");
@@ -174,10 +186,9 @@ class GuazimanhuaSource extends ComicSource {
     }
     let subtitle = chapterName || "";
     if (time) subtitle += (subtitle ? " · " : "") + time;
-    const title = this._text(titleEl) || this._attr(img, "alt").replace(/最新更新封面$/, "");
     return new Comic({
       id: id,
-      title: title,
+      title: this._text(titleEl) || this._attr(img, "alt").replace(/最新更新封面$/, ""),
       cover: this._abs(this._attr(img, "src")),
       subtitle: subtitle,
       tags: tags,
@@ -185,6 +196,7 @@ class GuazimanhuaSource extends ComicSource {
     });
   }
 
+  /** 解析排行榜行 article.table-row */
   _parseRank(el) {
     if (!el) return null;
     const a = el.querySelector("a.comic-cell") || el.querySelector("a");
@@ -209,13 +221,14 @@ class GuazimanhuaSource extends ComicSource {
     });
   }
 
+  /** 从详情页 JSON-LD 里取 dateModified（DOM 日期缺失时的兜底） */
   _jsonLdUpdateTime(doc) {
     const scripts = doc.querySelectorAll("script");
     if (!scripts) return "";
     for (const s of scripts) {
       if (this._attr(s, "type") !== "application/ld+json") continue;
       try {
-        const data = JSON.parse(this._str(s.innerHTML));
+        const data = JSON.parse(s.innerHTML);
         const list = Array.isArray(data)
           ? data
           : data && data["@graph"]
@@ -223,7 +236,7 @@ class GuazimanhuaSource extends ComicSource {
           : [data];
         for (const item of list) {
           if (item && item.dateModified) {
-            return this._str(item.dateModified).slice(0, 10);
+            return String(item.dateModified).slice(0, 10);
           }
         }
       } catch (e) {
@@ -239,6 +252,7 @@ class GuazimanhuaSource extends ComicSource {
 
   explore = [
     {
+      // 最近更新：/update.php?page=N，每页 30 条
       title: "最近更新",
       type: "multiPageComicList",
       load: async (page) => {
@@ -254,13 +268,14 @@ class GuazimanhuaSource extends ComicSource {
               if (c) comics.push(c);
             }
           }
-          return { comics: comics, maxPage: this._maxPage(doc, "nav.pagination", p) };
+          return { comics: comics, maxPage: this._maxPage(doc, "nav.pagination") };
         } finally {
           doc.dispose();
         }
       }
     },
     {
+      // 人气榜：/top.php（无分页）
       title: "人气榜",
       type: "multiPageComicList",
       load: async () => {
@@ -282,6 +297,7 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
     {
+      // 新作榜：/top.php?type=new
       title: "新作榜",
       type: "multiPageComicList",
       load: async () => {
@@ -303,6 +319,7 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
     {
+      // 收藏榜：/top.php?type=fav　（待实测：内容是否随 type 变化）
       title: "收藏榜",
       type: "multiPageComicList",
       load: async () => {
@@ -324,6 +341,7 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
     {
+      // 分类精选：/category.php?sort=daily&page=N
       title: "分类精选",
       type: "multiPageComicList",
       load: async (page) => {
@@ -339,13 +357,14 @@ class GuazimanhuaSource extends ComicSource {
               if (c) comics.push(c);
             }
           }
-          return { comics: comics, maxPage: this._maxPage(doc, "nav.pager", p) };
+          return { comics: comics, maxPage: this._maxPage(doc, "nav.pager") };
         } finally {
           doc.dispose();
         }
       }
     },
     {
+      // 首页推荐：多分区（无 viewMore，避免跳转目标格式版本差异）
       title: "首页推荐",
       type: "multiPartPage",
       load: async () => {
@@ -381,6 +400,7 @@ class GuazimanhuaSource extends ComicSource {
 
   /* ============================================================
    * 分类与分类结果
+   * category 的 param 直接编码为查询串片段（如 cid=25&is_end=2）
    * ============================================================ */
 
   category = {
@@ -464,6 +484,7 @@ class GuazimanhuaSource extends ComicSource {
       }
     ],
 
+    /** 分类结果：GET /category.php?<param>&<options>&page=N */
     load: async (category, param, options, page) => {
       const params = this._parseParams(param);
       this._applyOptions(params, options);
@@ -480,12 +501,13 @@ class GuazimanhuaSource extends ComicSource {
             if (c) comics.push(c);
           }
         }
-        return { comics: comics, maxPage: this._maxPage(doc, "nav.pager", p) };
+        return { comics: comics, maxPage: this._maxPage(doc, "nav.pager") };
       } finally {
         doc.dispose();
       }
     },
 
+    /** 排行榜：GET /top.php?type=...&period=...，站点无分页 */
     ranking: {
       options: [
         {
@@ -507,7 +529,7 @@ class GuazimanhuaSource extends ComicSource {
           ]
         }
       ],
-      load: async (option) => {
+      load: async (option, page) => {
         const params = {};
         if (Array.isArray(option)) {
           this._applyOptions(params, option);
@@ -515,8 +537,9 @@ class GuazimanhuaSource extends ComicSource {
           this._applyOptions(params, [option]);
         } else if (option && typeof option === "object") {
           for (const k in option) {
-            const val = this._str(option[k]);
-            if (val) params[k] = val;
+            if (option[k] !== undefined && option[k] !== null && option[k] !== "") {
+              params[k] = option[k];
+            }
           }
         }
         const html = await this._get("/top.php" + this._query(params));
@@ -539,13 +562,13 @@ class GuazimanhuaSource extends ComicSource {
   };
 
   /* ============================================================
-   * 搜索
+   * 搜索：GET /category.php?keyword=<编码>&page=N
    * ============================================================ */
 
   search = {
     optionList: [],
     load: async (keyword, options, page) => {
-      const params = { keyword: this._str(keyword) };
+      const params = { keyword: keyword || "" };
       this._applyOptions(params, options);
       const p = Math.max(1, Number(page) || 1);
       params.page = String(p);
@@ -560,7 +583,7 @@ class GuazimanhuaSource extends ComicSource {
             if (c) comics.push(c);
           }
         }
-        return { comics: comics, maxPage: this._maxPage(doc, "nav.pager", p) };
+        return { comics: comics, maxPage: this._maxPage(doc, "nav.pager") };
       } finally {
         doc.dispose();
       }
@@ -572,17 +595,19 @@ class GuazimanhuaSource extends ComicSource {
    * ============================================================ */
 
   comic = {
+    /** 链接识别：/comic.php?id=18741 */
     link: {
       domains: ["www.guazimanhua.com", "guazimanhua.com"],
       linkToId: (url) => {
-        const m = this._str(url).match(/comic\.php\?id=(\d+)/);
+        const m = String(url || "").match(/comic\.php\?id=(\d+)/);
         return m ? m[1] : null;
       }
     },
     idMatch: "comic\\.php\\?id=\\d+",
 
+    /** 详情：站点章节为倒序，这里反转为「旧 → 新」 */
     loadInfo: async (id) => {
-      const cid = this._str(id);
+      const cid = String(id || "");
       const html = await this._get("/comic.php?id=" + encodeURIComponent(cid));
       const doc = new HtmlDocument(html);
       try {
@@ -596,12 +621,13 @@ class GuazimanhuaSource extends ComicSource {
         const tags = {};
         if (status) tags["状态"] = [status];
 
+        // .cinema-strip 的「作者 / 分类 / 题材 / 热度 / 最新」
         const strips = doc.querySelectorAll(".cinema-strip div");
         if (strips) {
           for (const d of strips) {
             const label = this._text(d.querySelector("span"));
             const value = this._text(d.querySelector("b"));
-            if (!value) continue;
+            if (!value) continue; // 站点部分作品的分类/题材为空
             if (label === "作者") {
               tags["author"] = value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
             } else {
@@ -610,6 +636,7 @@ class GuazimanhuaSource extends ComicSource {
           }
         }
 
+        // 更新日期：优先正文「阅读状态」，兜底 JSON-LD dateModified
         let updateTime = "";
         const summaryArticles = doc.querySelectorAll(".geo-summary-panel article");
         if (summaryArticles) {
@@ -626,6 +653,7 @@ class GuazimanhuaSource extends ComicSource {
         }
         if (!updateTime) updateTime = this._jsonLdUpdateTime(doc);
 
+        // 章节：PC 与移动两份 DOM 内容一致，优先 PC
         let anchors = doc.querySelectorAll(".all-chapter-grid a");
         if (!anchors || anchors.length === 0) {
           anchors = doc.querySelectorAll(".mobile-chapter-grid a");
@@ -638,7 +666,7 @@ class GuazimanhuaSource extends ComicSource {
             if (epId && name) forward.push({ id: epId, name: name });
           }
         }
-
+        // 站点顺序为新→旧，反转为旧→新；用 ep_ 前缀保证对象键按插入顺序枚举
         const chapters = {};
         for (let i = forward.length - 1; i >= 0; i--) {
           chapters["ep_" + forward[i].id] = forward[i].name;
@@ -658,8 +686,9 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
 
+    /** 章节正文：服务端直出 <img src>，按 DOM 顺序输出 */
     loadEp: async (comicId, epId) => {
-      let siteId = this._str(epId);
+      let siteId = String(epId || "");
       if (siteId.indexOf("ep_") === 0) siteId = siteId.slice(3);
       if (!siteId) return { images: [] };
 
@@ -671,62 +700,67 @@ class GuazimanhuaSource extends ComicSource {
         if (imgs) {
           for (const img of imgs) {
             let src = this._attr(img, "src");
+            // 站点当前只用 src；保留 data-original/data-src 作未来兼容
             if (!src) src = this._attr(img, "data-original") || this._attr(img, "data-src");
             const abs = this._abs(src);
             if (abs) images.push(abs);
           }
         }
-        if (!images.length) {
-          throw new Error("瓜子漫画：未解析到章节图片（章节 ID: " + siteId + "）");
-        }
+        // 待实测：若站点新增接口动态返回图片，可在此处追加 JSON 解析分支
         return { images: images };
       } finally {
         doc.dispose();
       }
     },
 
+    /** 正文图片请求头：实测图床不强制 Referer，保留以兼容未来策略 */
     onImageLoad: (imageKey) => ({
-      url: this._str(imageKey),
+      url: imageKey,
       headers: {
-        "User-Agent": this.headers["User-Agent"],
-        "Referer": this.headers["Referer"]
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.guazimanhua.com/"
       }
     }),
 
+    /** 封面/缩略图不继承正文请求头，必须同步单独配置 */
     onThumbnailLoad: (imageKey) => ({
-      url: this._str(imageKey),
+      url: imageKey,
       headers: {
-        "User-Agent": this.headers["User-Agent"],
-        "Referer": this.headers["Referer"]
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.guazimanhua.com/"
       }
     }),
 
+    /** 标签点击：作者/题材统一转搜索；需要分类跳转可在此改为 {page:"category",...} */
     onClickTag: (namespace, tag) => {
-      const t = this._str(tag);
-      if (!t) return null;
-      return { page: "search", attributes: { text: t, options: [] } };
+      if (!tag) return null;
+      return { page: "search", attributes: { text: String(tag), options: [] } };
     }
   };
 
   /* ============================================================
-   * 账号
+   * 账号：表单 POST /login.php
+   * 失败返回 HTTP 200 + .form-alert.error，不能只看状态码
    * ============================================================ */
 
   account = {
     login: async (account, password) => {
       const body =
-        "account=" + encodeURIComponent(this._str(account)) +
-        "&password=" + encodeURIComponent(this._str(password)) +
+        "account=" + encodeURIComponent(account || "") +
+        "&password=" + encodeURIComponent(password || "") +
         "&remember=1";
-      const reqHeaders = Object.assign({}, this.headers, {
+      const headers = Object.assign({}, this.headers, {
         "Content-Type": "application/x-www-form-urlencoded"
       });
-      const res = await Network.post(this.baseUrl + "/login.php", reqHeaders, body);
+      const res = await Network.post(this.baseUrl + "/login.php", headers, body);
       if (!res || (res.status !== 200 && res.status !== 302)) {
         throw new Error("登录请求失败：HTTP " + (res ? res.status : "null"));
       }
 
-      const doc = new HtmlDocument(this._str(res.body));
+      // 1) 检查错误提示（桌面与移动两套节点）
+      const doc = new HtmlDocument(res.body || "");
       let errorMsg = "";
       try {
         const alert =
@@ -738,24 +772,25 @@ class GuazimanhuaSource extends ComicSource {
       }
       if (errorMsg) throw new Error(errorMsg);
 
+      // 2) 待实测：成功后是否 302 到 /user.php、会话 Cookie 名称未知。
+      //    用个人中心页面是否不再出现「未登录」作为二次判定。
       const verify = await Network.get(this.baseUrl + "/user.php", this.headers);
-      const verifyBody = verify ? this._str(verify.body) : "";
       if (
         verify &&
         verify.status === 200 &&
-        verifyBody.indexOf("登录后进入个人中心") === -1 &&
-        verifyBody.indexOf("未登录") === -1
+        verify.body.indexOf("登录后进入个人中心") === -1 &&
+        verify.body.indexOf("未登录") === -1
       ) {
         return "登录成功";
       }
-      throw new Error("登录状态未确认：请检查账号密码或改用 WebView 登录");
+      throw new Error("登录状态未确认：请检查账号或使用 WebView 登录（待实测确认）");
     },
 
     logout: async () => {
       try {
         await Network.get(this.baseUrl + "/logout.php", this.headers);
       } catch (e) {
-        // 忽略登出请求异常
+        // 退出接口异常时仍清理本地 Cookie
       }
       try {
         await Network.deleteCookies(this.baseUrl);
@@ -764,15 +799,17 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
 
+    // 降级方案：账号密码登录失效时，用内置 WebView 完成站内登录
     loginWithWebview: {
       url: "https://www.guazimanhua.com/login.php",
       checkStatus: (url, title) => {
-        const u = this._str(url);
-        const t = this._str(title);
+        const u = String(url || "");
+        const t = String(title || "");
         return u.indexOf("/user.php") >= 0 || t.indexOf("个人中心") >= 0;
       }
     },
 
     registerWebsite: "https://www.guazimanhua.com/register.php"
+    // 待实测：取得有效会话 Cookie 名称后，可补充 loginWithCookies
   };
 }
