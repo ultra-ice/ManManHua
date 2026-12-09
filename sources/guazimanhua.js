@@ -509,25 +509,20 @@ class GuazimanhuaSource extends ComicSource {
 
     /** 排行榜：GET /top.php?type=...&period=...，站点无分页 */
     ranking: {
+      // 【兼容修复 / NoSuchMethodError】
+      // Venera 的 Dart 层在解析 categoryComics.ranking.options 时，会对数组里
+      // 的每一个元素直接调用 option.contains("-") 并按 "-" 切成
+      // 「加载值-显示名」。因此这里必须是扁平的字符串数组；原先写成
+      // [{label, options}] 对象（2 个键的 Map）会被 Dart 当成 Map，
+      // 在「添加源」阶段就抛出 _Map<String, dynamic> has no instance method 'contains'。
       options: [
-        {
-          label: "榜单",
-          options: [
-            "type=-人气榜",
-            "type=new-新作榜",
-            "type=fav-收藏榜",
-            "type=sale-畅销榜"
-          ]
-        },
-        {
-          label: "周期",
-          options: [
-            "period=-全部",
-            "period=today-今天",
-            "period=week-近7天",
-            "period=month-近30天"
-          ]
-        }
+        "type=-全站人气榜",
+        "type=new-新作榜",
+        "type=fav-收藏榜",
+        "type=sale-畅销榜",
+        "period=today-今日榜",
+        "period=week-近7天榜",
+        "period=month-近30天榜"
       ],
       load: async (option, page) => {
         const params = {};
