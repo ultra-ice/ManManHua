@@ -50,7 +50,8 @@ const JM_PROBE_PATH = "/setting?app_img_shunt=1&express=";
 
 /* 毫秒常量 */
 const JM_API_TIMEOUT = 6000, JM_API_BUDGET = 15000;
-const JM_WEB_TIMEOUT = 10000, JM_HTML_TIMEOUT = 6000, JM_IMG_TIMEOUT = 6000;
+const JM_WEB_TIMEOUT = 10000, JM_HTML_TIMEOUT = 6000, JM_IMG_TIMEOUT = 4000;
+const JM_IMG_PROBE_ALT = 3500; /* 兜底图床探测：首图已失败过，别再按满额等 */
 const JM_PROBE_TIMEOUT = 2500, JM_PROBE_GRACE = 180;
 const JM_PROBE_KEEP = 600000, JM_PROBE_RETRY = 60000;
 const JM_WEB_KEEP = 600000, JM_WEB_RETRY = 60000;
@@ -94,7 +95,7 @@ let JM_LINE_MEM = "";
 class JmcomicSource extends ComicSource {
   name = "禁漫天堂";
   key = "jmcomic";
-  version = "1.1.0";
+  version = "1.2.0";
   minAppVersion = "1.16.0";
   url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/jmcomic.js";
 
@@ -125,7 +126,7 @@ class JmcomicSource extends ComicSource {
 
   /* 运行期状态 */
   _lineBest = -1; _lineMs = []; _lineFails = []; _lineWhy = []; _lineCat = []; _diagLog = [];
-  _probeUntil = 0; _probing = null; _lineRestored = false; _failStreak = 0;
+  _probeUntil = 0; _probing = null; _lineRestored = false; _failStreak = 0; _probedOnce = false;
   _routeWeb = false; _routeUntil = 0; _webDeadUntil = 0; _webWhy = "";
   _imgCache = {}; _linesCache = null; _linesKey = ""; _lastHost = ""; _imgCdn = "";
   _discHosts = null; _discUntil = 0;
@@ -500,26 +501,18 @@ class JmcomicSource extends ComicSource {
     let why = seen.why;
 
     if (status === 200 && seen.ok) {
-      const raw = this._s(this._field(seen.env, "data"));
-      if (!raw) {
-        kind = "nodata";
-        why = "响应缺少 data 字段（接口口径不符）";
+      const got = this._payload(seen.env, time);
+      if (!got.ok) {
+        kind = got.cat;
+        why = got.why;
+      } else if (!this._obj(got.data)) {
+        kind = "decrypt";
+        why = "解密结果不是对象";
       } else {
-        try {
-          const setting = this._decrypt(raw, time);
-          if (!this._obj(setting)) {
-            kind = "decrypt";
-            why = "解密结果不是对象";
-          } else {
-            kind = "json";
-            why = "";
-            const host = this._imgHost(this._field(setting, "img_host"));
-            if (host && !this._imgCdn) this._imgCdn = host; // 顺带取回图床
-          }
-        } catch (e) {
-          kind = "decrypt";
-          why = "密文解密失败（" + (this._s(e && e.message) || "未知") + "）";
-        }
+        kind = "json";
+        why = "";
+        const host = this._imgHost(this._field(got.data, "img_host"));
+        if (host && !this._imgCdn) this._imgCdn = host; // 顺带取回图床
       }
     } else if (status !== 200) {
       kind = this._httpCat(status);
@@ -600,6 +593,7 @@ class JmcomicSource extends ComicSource {
 
   _startProbe() {
     if (this._probing) return this._probing;
+    this._probedOnce = true;
     const p = this._doProbe();
     this._probing = p;
     const clear = () => { if (this._probing === p) this._probing = null; };
@@ -625,6 +619,11 @@ class JmcomicSource extends ComicSource {
       return this._lineBest;
     }
     if (!force && this._lineBest >= 0) {
+      this._startProbe();
+      return this._lineBest;
+    }
+    // 已经测过一轮仍无可用线：后台重测，本次按索引顺序逐条试，不再让每个请求都干等一轮 2.5s 测速
+    if (!force && this._probedOnce) {
       this._startProbe();
       return this._lineBest;
     }
@@ -967,18 +966,45 @@ class JmcomicSource extends ComicSource {
   }
 
   /**
+   * data 段 → 数据。三种形态都认：AES 密文（APP 默认）/ 明文对象（/login 与不加密镜像）/ 明文字符串化 JSON。
+   * 只认密文会把「明文 data」误判成「缺少 data 字段」，进而把可用线路判死、把登录失败说成接口不可用。
+   */
+  _payload(env, time) {
+    const raw = this._field(env, "data");
+    if (raw === undefined || raw === null) return { cat: "nodata", why: "响应缺少 data 字段（接口口径不符）" };
+
+    let isObj = false;
+    try { isObj = typeof raw === "object"; } catch (e) { isObj = false; }
+    if (isObj) return { ok: true, data: raw };
+
+    const s = this._s(raw).trim();
+    if (!s) return { cat: "nodata", why: "data 字段为空字符串" };
+    const first = s.charAt(0);
+    if (first === "{" || first === "[") {
+      try { return { ok: true, data: JSON.parse(s) }; } catch (e) { /* 不是明文 JSON，按密文再试 */ }
+    }
+    try {
+      return { ok: true, data: this._decrypt(s, time) };
+    } catch (e) {
+      return { cat: "decrypt", why: "密文解密失败（" + (this._s(e && e.message) || "未知") + "）" };
+    }
+  }
+
+  /**
    * 单条线路尝试一次（GET/POST 共用）：网络归因、状态归因、形态校验、解密。
+   * wait：本条线路的等待上限（整轮预算递减，避免后段线路还按满额 6s 等）
    * 返回 { ok, data } 或 { cat, why, status, text, seen, auth?, biz? }
    */
-  async _tryLine(line, req, time, method, body) {
+  async _tryLine(line, req, time, method, body, wait) {
     const headers = this._tokenHeaders(time);
+    const ms = this._num(wait, 0) > 0 ? this._num(wait, 0) : JM_API_TIMEOUT;
     let res = null;
     try {
       if (method === "POST") {
         headers["content-type"] = "application/x-www-form-urlencoded";
-        res = await this._raceTimeout(Network.post(line.host + req, headers, this._s(body)), JM_API_TIMEOUT, line.name);
+        res = await this._raceTimeout(Network.post(line.host + req, headers, this._s(body)), ms, line.name);
       } else {
-        res = await this._raceTimeout(Network.get(line.host + req, headers), JM_API_TIMEOUT, line.name);
+        res = await this._raceTimeout(Network.get(line.host + req, headers), ms, line.name);
       }
     } catch (e) {
       const info = this._netCat(this._s(e && e.message));
@@ -1003,20 +1029,19 @@ class JmcomicSource extends ComicSource {
     if (!seen.ok) return { cat: seen.kind, why: seen.why, status: status, text: text, seen: seen };
 
     const env = seen.env;
-    const raw = this._s(this._field(env, "data"));
-    if (!raw) {
-      const biz =
-        this._clean(this._field(env, "errorMsg")) ||
-        this._clean(this._field(env, "msg")) ||
-        this._clean(this._field(env, "error"));
-      if (biz) return { biz: biz, status: status, text: text, seen: seen };
-      return { cat: "nodata", why: "响应缺少 data 字段（接口口径不符）", status: status, text: text, seen: seen };
+    const got = this._payload(env, time);
+    if (!got.ok) {
+      // 有业务错误文案就按业务错误报，别把「账号/参数不对」说成「结构异常」
+      if (got.cat === "nodata") {
+        const biz =
+          this._clean(this._field(env, "errorMsg")) ||
+          this._clean(this._field(env, "msg")) ||
+          this._clean(this._field(env, "error"));
+        if (biz) return { biz: biz, status: status, text: text, seen: seen };
+      }
+      return { cat: got.cat, why: got.why, status: status, text: text, seen: seen };
     }
-    try {
-      return { ok: true, data: this._decrypt(raw, time), status: status };
-    } catch (e) {
-      return { cat: "decrypt", why: "密文解密失败（" + (this._s(e && e.message) || "未知") + "）", status: status, text: "" };
-    }
+    return { ok: true, data: got.data, status: status };
   }
 
   /**
@@ -1034,6 +1059,7 @@ class JmcomicSource extends ComicSource {
     const order = this._lineOrder();
     const req = this._pathPrefix() + p;
     const fails = [];
+    const authFails = [];
     const skipped = [];
     const startedAt = Date.now();
     let attempted = 0;
@@ -1053,35 +1079,34 @@ class JmcomicSource extends ComicSource {
       }
       attempted++;
 
-      const r = await this._tryLine(line, req, Math.floor(Date.now() / 1000), tag, body);
+      // 剩余预算决定本条线路的等待上限：后段线路不再按满额 6s 干等
+      const left = JM_API_BUDGET - (Date.now() - startedAt);
+      const wait = left <= 0 ? JM_API_TIMEOUT : Math.min(JM_API_TIMEOUT, Math.max(2500, left));
+      const r = await this._tryLine(line, req, Math.floor(Date.now() / 1000), tag, body, wait);
 
       if (r.auth) {
         const seen = r.seen;
         const kind = seen ? this._s(seen.kind) : "";
         const env = seen ? seen.env : null;
-        const plain = !seen || seen.ok === true || kind === "empty" || kind === "text";
-        if (!isPost && plain) {
-          const msg = this._clean(this._field(env, "errorMsg")) || this._clean(this._field(env, "msg")) || this._clean(this._field(env, "error"));
-          let logged = false;
-          try { logged = !!this.isLogged; } catch (e) { logged = false; }
-          if (msg && msg.indexOf("登入") >= 0 && logged) throw new Error("Login expired");
-          throw new Error(
-            "禁漫天堂：该接口需要登录（HTTP " + r.status + (msg ? "，" + msg : "") + "）。请在源详情页的「账号」里登录后重试"
-          );
-        }
-        if (!isPost) { // 401/403 且回网页：疑似风控，记失败换线
-          const why = "HTTP " + r.status + " 且" + seen.why + "（疑似风控拦截）";
-          fails.push({ line: line, cat: seen.kind, why: why });
+        const msg =
+          this._clean(this._field(env, "errorMsg")) ||
+          this._clean(this._field(env, "msg")) ||
+          this._clean(this._field(env, "error"));
+        // 登录请求的空响应体也算「凭据被拒」，不该归到风控
+        const plain = isPost || !seen || seen.ok === true || kind === "empty" || kind === "text";
+        const why = "HTTP " + r.status + (msg ? "（" + msg + "）" : "") + (plain ? "" : "，" + (this._s(seen.why) || "响应体不是 JSON 业务数据"));
+
+        if (!plain) { // 401/403 + 网页/拦截页 → 风控，不是「需要登录」
+          fails.push({ line: line, cat: kind || "wall", why: "HTTP " + r.status + " 且" + this._s(seen.why) + "（疑似风控拦截）" });
           this._diag(line, tag, req, r.status, r.text, why);
-          this._noteLineFail(idx, true, seen.kind);
+          this._noteLineFail(idx, true, kind || "wall");
           continue;
         }
-        if (seen && seen.ok) {
-          const msg = this._clean(this._field(env, "errorMsg")) || this._clean(this._field(env, "msg")) || ("HTTP " + r.status);
-          throw new Error("禁漫天堂：登录失败（" + msg + "）");
-        }
-        fails.push({ line: line, cat: "http4xx", why: "HTTP " + r.status + "（响应体不是 JSON 业务数据）" });
-        this._noteLineFail(idx, true, "http4xx");
+
+        // 真·鉴权响应：先记下再换线。不同镜像匿名松紧不同，一条 401 不代表全线都要登录
+        authFails.push({ line: line, why: why, msg: msg, status: r.status });
+        fails.push({ line: line, cat: "http4xx", why: why });
+        this._diag(line, tag, req, r.status, r.text, why);
         continue;
       }
       if (r.biz) throw new Error("禁漫天堂：" + r.biz);
@@ -1101,6 +1126,31 @@ class JmcomicSource extends ComicSource {
       // 真能跑通的线路即当前最优
       if (idx !== this._lineBest) { this._lineBest = idx; this._saveLine(line.id); }
       return r.data;
+    }
+
+    // 有鉴权拒绝：优先按「需要登录 / 凭据被拒」报，别吞成「全线不可用」；线路本身是活的，不重置测速
+    if (authFails.length) {
+      const first = authFails[0];
+      const rows = [];
+      for (let i = 0; i < authFails.length && i < 4; i++) {
+        const a = authFails[i];
+        rows.push((this._s(a.line && a.line.name) || "线路") + "：" + this._s(a.why));
+      }
+      const rowText = rows.join("；") + (authFails.length > 4 ? "；另 " + (authFails.length - 4) + " 条略" : "");
+      if (isPost) {
+        throw new Error(
+          "禁漫天堂：登录失败（" + (first.msg || "账号或密码不正确") + "，HTTP " + first.status + "）。" +
+          "已尝试 " + attempted + " 条线路。" + (rowText ? "明细：" + rowText + "。" : "") +
+          "密码确认无误仍失败时，多为该站要求网页端/验证码校验，或当前出口 IP 被风控。"
+        );
+      }
+      let logged = false;
+      try { logged = !!this.isLogged; } catch (e) { logged = false; }
+      if (first.msg && first.msg.indexOf("登入") >= 0 && logged) throw new Error("Login expired");
+      throw new Error(
+        "禁漫天堂：该接口需要登录（HTTP " + first.status + (first.msg ? "，" + first.msg : "") + "）。请在源详情页的「账号」里登录后重试" +
+        (authFails.length > 1 ? "（" + authFails.length + " 条线路均如此）" : "")
+      );
     }
 
     if (isPost) throw new Error("禁漫天堂：登录请求全部线路失败。" + this._failMsg(req, fails));
@@ -1757,7 +1807,7 @@ class JmcomicSource extends ComicSource {
     this._imgCdn = "";
     const alt = this._apiPhotos(epId, names);
     const altFirst = alt.length ? alt[0] : "";
-    const r2 = await this._checkImg(altFirst, "api|" + this._hostOf(altFirst), headers, "章节首图·兜底");
+    const r2 = await this._checkImg(altFirst, "api|" + this._hostOf(altFirst), headers, "章节首图·兜底", JM_IMG_PROBE_ALT);
     if (r2.ok) {
       this._log("[图片] 图床切换：img_host 404 → 内置 " + this._imgBase() + " 可读，本章改用兜底图床");
       return alt;
@@ -1784,8 +1834,8 @@ class JmcomicSource extends ComicSource {
     return head + tail;
   }
 
-  /** 图片可用性探测：只关心状态码，成功 10 分钟 / 失败 60 秒缓存 */
-  async _checkImg(url, key, headers, label) {
+  /** 图片可用性探测：只关心状态码，成功 10 分钟 / 失败 60 秒缓存；wait 可覆盖默认上限 */
+  async _checkImg(url, key, headers, label, wait) {
     const u = this._s(url);
     if (!u) return { ok: false, status: 0, why: "图片地址为空", at: Date.now(), url: "" };
 
@@ -1793,10 +1843,11 @@ class JmcomicSource extends ComicSource {
     const hit = this._imgCache[ck];
     if (hit && Date.now() - this._num(hit.at, 0) < (hit.ok ? JM_IMG_KEEP : JM_IMG_KEEP_BAD)) return hit;
 
+    const ms = this._num(wait, 0) > 0 ? this._num(wait, 0) : JM_IMG_TIMEOUT;
     let status = 0;
     let why = "";
     try {
-      const res = await this._raceTimeout(Network.get(u, headers), JM_IMG_TIMEOUT, label || "图片");
+      const res = await this._raceTimeout(Network.get(u, headers), ms, label || "图片");
       status = res && typeof res.status === "number" ? res.status : 0;
       if (!status) why = "无 HTTP 状态（连接被拦截/未返回）";
     } catch (e) {
@@ -2174,10 +2225,24 @@ class JmcomicSource extends ComicSource {
 
   account = {
     login: async (username, password) => {
-      const body = "username=" + encodeURIComponent(this._s(username)) + "&password=" + encodeURIComponent(this._s(password));
+      // 宿主有两种传法：login(u, p) 与 login({ username, password })，都接住
+      const box = this._obj(username);
+      const u = this._clean(box ? (this._field(box, "username") || this._field(box, "email") || this._field(box, "account")) : username);
+      const pw = this._s(box ? this._field(box, "password") : password);
+      if (!u || !pw) throw new Error("禁漫天堂：请输入账号与密码");
+      const body = "username=" + encodeURIComponent(u) + "&password=" + encodeURIComponent(pw);
       const data = await this._apiPost("/login", body);
       const uid = this._clean(this._field(data, "uid"));
-      if (!uid) throw new Error("禁漫天堂：登录返回里没有 uid，账号或密码可能不正确");
+      if (!uid) {
+        const msg =
+          this._clean(this._field(data, "errorMsg")) ||
+          this._clean(this._field(data, "msg")) ||
+          this._clean(this._field(data, "error"));
+        throw new Error(
+          "禁漫天堂：登录未返回 uid" + (msg ? "（" + msg + "）" : "") +
+          "。账号或密码可能不正确，或该线路对登录加了网页端/验证码校验。"
+        );
+      }
       try {
         if (typeof this.saveData === "function") this.saveData("jm_uid", uid);
       } catch (e) { /* cookie 已由宿主保存 */ }
@@ -2187,7 +2252,11 @@ class JmcomicSource extends ComicSource {
     logout: async () => {
       const lines = this._allLines();
       for (let i = 0; i < lines.length; i++) {
-        try { Network.deleteCookies(lines[i].host); } catch (e) { /* 宿主不支持时忽略 */ }
+        const host = this._s(lines[i].host).replace(/\/+$/, "");
+        if (!host) continue;
+        // 传 origin 与 origin/ 两种形态：宿主对两种键的匹配口径不一致，漏一个就会「退出后仍已登录」
+        try { Network.deleteCookies(host); } catch (e) { /* 宿主不支持时忽略 */ }
+        try { Network.deleteCookies(host + "/"); } catch (e) { /* 同上 */ }
       }
       try {
         if (typeof this.saveData === "function") this.saveData("jm_uid", "");

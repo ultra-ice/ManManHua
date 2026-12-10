@@ -43,6 +43,9 @@ const PICA_PROBE_GRACE = 180;
 const PICA_PROBE_KEEP = 600000;
 const PICA_PROBE_RETRY = 60000;
 
+/** 接口请求上限：单线等待 / 整轮预算（无上限时黑洞线会一直挂到宿主默认超时） */
+const PICA_API_TIMEOUT = 8000, PICA_API_BUDGET = 16000;
+
 /** 最快线路落盘用的 cookie 键（值 = 线路 id） */
 const PICA_LINE_COOKIE = "pica_line";
 /** 最优线路的进程内副本（跨实例复用，避免每次都读 cookie） */
@@ -87,7 +90,7 @@ const PICA_CATEGORY_GUESS = ["同人", "短篇", "單本", "長篇", "全彩", "
 class PicaSource extends ComicSource {
   name = "哔咔漫画";
   key = "pica";
-  version = "1.1.0";
+  version = "1.2.0";
   minAppVersion = "1.16.0";
   url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/pica.js";
 
@@ -114,7 +117,7 @@ class PicaSource extends ComicSource {
 
   /* 运行期状态 */
   _tokenCache = ""; _lineBest = -1; _lineMs = []; _lineFails = []; _probeUntil = 0; _probing = null;
-  _lineRestored = false; _failStreak = 0; _linesCache = null; _linesKey = "";
+  _lineRestored = false; _failStreak = 0; _linesCache = null; _linesKey = ""; _probedOnce = false;
   _seq = 1; _cats = null; _lastLine = ""; _lastStatus = 0;
 
   /* ---------------- 安全取值（桥接值可能是 null / Map / List，禁止直接调方法） ---------------- */
@@ -438,6 +441,7 @@ class PicaSource extends ComicSource {
 
   _startProbe() {
     if (this._probing) return this._probing;
+    this._probedOnce = true;
     const p = this._doProbe();
     this._probing = p;
     const clear = () => { if (this._probing === p) this._probing = null; };
@@ -466,6 +470,11 @@ class PicaSource extends ComicSource {
       return this._lineBest;
     }
     if (!force && this._lineBest >= 0) {
+      this._startProbe();
+      return this._lineBest;
+    }
+    // 已经测过一轮仍无可用线：后台重测，本次按索引顺序逐条试，不再让每个请求都干等一轮测速
+    if (!force && this._probedOnce) {
       this._startProbe();
       return this._lineBest;
     }
@@ -541,38 +550,50 @@ class PicaSource extends ComicSource {
    * 统一请求：自带签名、线路回退、错误码归一。
    * soft401（如浏览榜）：401 只当「这条线路不可用」，换线继续；全被拒抛带 picaSoft401 标记的错误，
    * 由调用方降级，而不是误判 token 过期。
+   * auth（登录）：401 说明凭据被拒，同样先换线，最后统一报「登录失败」而不是「请先登录」。
+   * 每条线路都有等待上限，且剩余预算递减 —— 否则一条黑洞线就能把整页拖到宿主超时。
    */
   async _api(method, pathWithQuery, body, opts) {
     const m = this._s(method).toUpperCase() || "GET";
     const p = this._s(pathWithQuery);
     if (!p) throw new Error("哔咔漫画：接口路径为空");
     const soft401 = !!(opts && opts.soft401);
+    const isAuth = !!(opts && opts.auth);
     const token = this._token();
 
     await this._ensureLine(false);
     const order = this._lineOrder();
     const total = order.length;
+    const startedAt = new Date().getTime();
 
     let lastMsg = "";
+    let denied = 0;
+    let deniedMsg = "";
     /** 已登录却只拿到 200 + 无 data 的线路（签名/鉴权被降级），不记为可用线路 */
     const emptyLines = [];
 
     for (let n = 0; n < total; n++) {
+      if (n > 0 && new Date().getTime() - startedAt > PICA_API_BUDGET) break;
       const idx = order[n];
       const line = this._allLines()[idx];
       const url = line.host + p;
+
+      const left = PICA_API_BUDGET - (new Date().getTime() - startedAt);
+      const wait = left <= 0 ? PICA_API_TIMEOUT : Math.min(PICA_API_TIMEOUT, Math.max(3000, left));
 
       let res = null;
       try {
         const hdrs = this._signHeaders(m, p, token);
         res = body === undefined || body === null
-          ? await Network.get(url, hdrs)
-          : await Network.post(url, hdrs, JSON.stringify(body));
+          ? await this._raceTimeout(Network.get(url, hdrs), wait, line.name)
+          : await this._raceTimeout(Network.post(url, hdrs, JSON.stringify(body)), wait, line.name);
       } catch (e) {
         const msg = this._s(e && e.message);
         // 签名/配置类错误不该继续换线路，直接抛出
         if (msg.indexOf("Convert") >= 0 || msg.indexOf("签名") >= 0) throw e;
-        lastMsg = line.name + " " + (msg || "网络异常");
+        // _raceTimeout 的文案已带线路名，去掉避免「官方直连 官方直连 超时」
+        const brief = msg.indexOf(line.name) === 0 ? msg.slice(line.name.length).trim() : msg;
+        lastMsg = line.name + " " + (brief || "网络异常");
         this._noteLineFail(idx);
         continue;
       }
@@ -596,12 +617,15 @@ class PicaSource extends ComicSource {
       }
 
       const code = this._num(this._field(json, "code"), 0);
+      // 只拦 401：403 在该站也表示「内容权限不足（付费/不可见）」，应交给 _data 原样报业务错误
       if (code === 401) {
-        if (soft401) { lastMsg = line.name + " 401 未授权"; continue; }
-        if (token) throw new Error("Login expired");
-        throw new Error(
-          "哔咔漫画：浏览、搜索与详情都需要登录。请在源详情页的「账号」里登录后重试（线路：" + line.name + "）"
-        );
+        const cmsg = this._clean(this._field(json, "message"));
+        if (!soft401) { // 先换线：不同线路对匿名/权限的松紧不同，一条 401 不等于全网需要登录
+          denied++;
+          if (!deniedMsg) deniedMsg = cmsg;
+        }
+        lastMsg = line.name + " HTTP " + status + " / code=" + code + (cmsg ? "（" + cmsg + "）" : "");
+        continue;
       }
 
       // 已登录却只拿到 {"code":200,"message":"success"}：该线路把签名/鉴权降级了
@@ -628,6 +652,19 @@ class PicaSource extends ComicSource {
       this._probeUntil = 0;
     }
 
+    if (denied) {
+      if (isAuth) {
+        throw new Error(
+          "哔咔漫画：登录失败（" + (deniedMsg || "HTTP 401 未授权") + "）。账号或密码不正确，或该线路要求网页端验证；" +
+          "已尝试 " + total + " 条线路。"
+        );
+      }
+      if (token) throw new Error("Login expired");
+      throw new Error(
+        "哔咔漫画：浏览、搜索与详情都需要登录。请在源详情页的「账号」里登录后重试（" + (lastMsg || "HTTP 401") + "）"
+      );
+    }
+
     if (soft401) {
       const e = new Error("哔咔漫画：该接口在当前线路上未授权（" + p + "，最后错误：" + (lastMsg || "未知") + "）");
       e.picaSoft401 = true;
@@ -644,14 +681,14 @@ class PicaSource extends ComicSource {
 
     const base = this._customBase();
     throw new Error(
-      "哔咔漫画：所有线路均不可用（最后错误：" + (lastMsg || "未知") + "）。" +
+      "哔咔漫画：所有线路均不可用（" + p + "，最后错误：" + (lastMsg || "未知") + "）。" +
       (base ? "当前在用自定义接口 " + base + "，请检查该地址是否可访问、是否需要代理或额外路径前缀；" : "下次请求会自动重新测速选线；") +
       "并确认当前网络能访问 picaapi 分流域名。"
     );
   }
 
   async _apiGet(pathWithQuery, opts) { return (await this._api("GET", pathWithQuery, null, opts)).json; }
-  async _apiPost(pathWithQuery, body) { return (await this._api("POST", pathWithQuery, body)).json; }
+  async _apiPost(pathWithQuery, body, opts) { return (await this._api("POST", pathWithQuery, body, opts)).json; }
 
   /** 取 data 段并校验 code；未登录时服务端会 200 + 无 data，统一成可读错误 */
   _data(json, label) {
@@ -728,7 +765,7 @@ class PicaSource extends ComicSource {
       const pwd = this._s(password);
       if (!acc || !pwd) throw new Error("哔咔漫画：请输入账号与密码");
 
-      const j = this._obj(await this._apiPost("/auth/sign-in", { email: acc, password: pwd }));
+      const j = this._obj(await this._apiPost("/auth/sign-in", { email: acc, password: pwd }, { auth: true }));
       const code = this._num(this._field(j, "code"), 0);
       let token = this._s(this._field(this._obj(this._field(j, "data")), "token"));
       if (!token) token = this._s(this._field(j, "token"));
@@ -949,18 +986,30 @@ class PicaSource extends ComicSource {
       title: "哔咔漫画·浏览榜",
       type: "multiPartPage",
       load: async () => {
+        // 三个时段并发拉：串行会把延迟叠成 3 倍，且每段都要各自走一遍线路回退
+        const jobs = [];
+        for (let i = 0; i < PICA_RANK_TABS.length; i++) {
+          const tab = PICA_RANK_TABS[i];
+          jobs.push(
+            this._apiGet("/comics/leaderboard?tt=" + tab[0] + "&ct=VC", { soft401: true })
+              .then((json) => this._collectComics(this._comicDocs(this._data(json, "/comics/leaderboard")).docs))
+              .then(
+                (comics) => ({ tab: tab, comics: comics }),
+                (e) => ({ tab: tab, err: e })
+              )
+          );
+        }
+        const results = await Promise.all(jobs);
+
         const parts = [];
         let denied = 0;
-        for (let i = 0; i < PICA_RANK_TABS.length; i++) {
-          const tt = PICA_RANK_TABS[i][0];
-          try {
-            const data = this._data(await this._apiGet("/comics/leaderboard?tt=" + tt + "&ct=VC", { soft401: true }), "/comics/leaderboard");
-            const comics = this._collectComics(this._comicDocs(data).docs);
-            if (comics.length) parts.push({ title: PICA_RANK_TABS[i][1] + "榜", comics: comics, viewMore: null });
-          } catch (e) {
-            if (e && e.picaSoft401) { denied++; continue; }
-            throw e;
+        for (let i = 0; i < results.length; i++) {
+          const r = results[i];
+          if (r.err) {
+            if (r.err.picaSoft401) { denied++; continue; }
+            throw r.err;
           }
+          if (r.comics.length) parts.push({ title: r.tab[1] + "榜", comics: r.comics, viewMore: null });
         }
         if (parts.length) return parts;
 
