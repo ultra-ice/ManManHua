@@ -15,6 +15,10 @@
  *           访问 /comics、详情、章节均正常），改为 soft401 处理：按参数与前端完全一致
  *           （tt/ct，不再带 page）→ 逐线路重试 → 仍被拒则降级为「最多观看」，
  *           不再整栏抛 Login expired。
+ *   v1.0.4：加入「多候选线路并发测速 + 最快线路缓存」：首次请求 / 缓存过期 / 连续失败时
+ *           并发探测各线路 /status.json（2.5s 超时），按「可达 + 响应耗时」加权排序，
+ *           首选耗时最短者；最优线路 id 落 cookie(pica_line) + 进程内存，跨会话复用；
+ *           测速全部失败时退回原顺序回退，不阻塞任何请求。
  *
  * 【一、站点形态：纯 SPA，无 HTML 可解析】
  *  入口页只有 3.7 KB 的挂载壳（<div id="root"> + boot-guardian），
@@ -37,8 +41,14 @@
  *  实测：`https://picaapi.part26.art/status.json` → `{"code":200,"message":"ok"}`；
  *        `https://picaapi.picacomic.com/status.json` → 首测连接超时，复测返回 400/1001
  *        （该域对 accept 头校验更严，属正常现象）。
- *  本源实现「线路池 + 自动回退」：一次请求内顺序尝试各线路，首个成功者被记住，
- *  后续请求从上次成功的线路开始，任一线路网络异常 / 5xx 立即换下一条。
+ *  本源实现「测速选优 + 线路池回退」：
+ *    · 首次请求 / 缓存过期（10 分钟）/ 连续失败时，**并发**打各线路的 /status.json
+ *      （2.5s 短超时），按「可达性 + 耗时」算权重，耗时最短且状态正常者设为首选线路；
+ *    · 首选线路 id 写入 cookie（pica_line）+ 进程内存，下次启动直接从此线路起跑；
+ *    · 首选线路连续 2 次硬失败 → 立即作废测速缓存，下一次请求重新测速；
+ *    · 测速全超时/全失败 → 完全退回原顺序回退机制，请求照常发出，不被测速阻塞。
+ *  单次请求内仍逐线路试，首个成功者被记住（成功线路自动晋升为首选），
+ *  任一线路网络异常 / 5xx 立即换下一条。
  *
  * 【三、鉴权：请求签名（header）+ 登录 token（authorization）】
  *  每个请求必须带 8 个签名头（前端 live 协议，顺序无关）：
@@ -133,9 +143,10 @@ const PICA_WEB = "https://bikawebapp.com";
 const PICA_BACKUP_WEB = "https://manhuabika.com";
 
 /**
- * 线路池（顺序即优先级）。
- * 第一项是前端默认线路 proxy2（实测 6 条分流域名全部可用）；官方直连放最后，
- * 它对匿名访问一律返回 401（比分流线路更严格），网络不通时会被自动跳过。
+ * 线路池（初始顺序即「测速全失败」时的兜底顺序）。
+ * 优先按测速结果排序，顺序本身只决定并列/未知时的先后。
+ * 官方直连放最后：它对匿名访问一律返回 401（比分流线路更严格），
+ * 测速时即使可达也会被加权排在后面。
  */
 const PICA_LINES = [
   { id: "proxy2_direct", name: "分流2", host: "https://picaapi.part26.art" },
@@ -146,6 +157,27 @@ const PICA_LINES = [
   { id: "proxy1_direct", name: "分流1", host: "https://picaapi.go2778.com" },
   { id: "official_direct", name: "官方直连", host: "https://picaapi.picacomic.com" }
 ];
+
+/** 测速探针路径（前端口径，返回 {"code":200,"message":"ok"}） */
+const PICA_PROBE_PATH = "/status.json";
+
+/** 单条线路测速超时（毫秒）：短超时，避免慢线路拖住首次请求 */
+const PICA_PROBE_TIMEOUT = 2500;
+
+/** 首条可用线路回来后的「等更快的」窗口（毫秒）：不等最慢的那条，避免被拖满超时 */
+const PICA_PROBE_GRACE = 180;
+
+/** 测速结果有效期（毫秒）：有效期内不再重复测速 */
+const PICA_PROBE_KEEP = 10 * 60 * 1000;
+
+/** 测速全失败后的重测冷却（毫秒）：防止无网络时每个请求都重测 */
+const PICA_PROBE_RETRY = 60 * 1000;
+
+/** 最快线路落盘用的 cookie 键（值 = 线路 id，如 proxy4_direct） */
+const PICA_LINE_COOKIE = "pica_line";
+
+/** 最快线路的进程内副本（跨实例复用，避免每次都读 cookie） */
+let PICA_LINE_MEM = -1;
 
 /** 签名常量：由 PicaWeb 前端 live 协议内置材料解码得到（详见文件头第三节） */
 const PICA_SIG_KEY =
@@ -214,7 +246,7 @@ class PicaSource extends ComicSource {
 
   key = "pica";
 
-  version = "1.0.3";
+  version = "1.0.4";
 
   minAppVersion = "1.16.0";
 
@@ -235,6 +267,30 @@ class PicaSource extends ComicSource {
 
   /** 上次成功的线路下标；下次请求从它开始，减少失败重试 */
   _lineIdx = 0;
+
+  /** 测速得出的最优线路下标（-1 = 尚未测出，此时按 _lineMs / 原顺序走） */
+  _lineBest = -1;
+
+  /** 各线路测速权重（小者优先；-1 / undefined = 不可用未测出） */
+  _lineMs = [];
+
+  /** 各线路连续硬失败计数（用于判定首选线路是否该作废） */
+  _lineFails = [];
+
+  /** 最近一次测速时间戳（0 = 从未测速） */
+  _probeAt = 0;
+
+  /** 最近一次测速是否至少有一条线路可用 */
+  _probeOK = false;
+
+  /** 进行中的测速 Promise（并发请求共享，避免重复测速） */
+  _probing = null;
+
+  /** 线路 cookie 是否已恢复过（只恢复一次） */
+  _lineRestored = false;
+
+  /** 整次请求全部线路失败（未拿到任何响应）的连续次数 */
+  _failStreak = 0;
 
   /** nonce 计数器 */
   _seq = 1;
@@ -425,6 +481,361 @@ class PicaSource extends ComicSource {
     );
   }
 
+  /* ================================================================
+   * 线路测速选优（v1.0.4）
+   * —— 目标：首次请求 / 缓存过期 / 连续失败时，用最短的等待选出最快线路，
+   *    之后所有接口（列表、搜索、详情、章节、看图分页）都从该线路起跑。
+   * ================================================================ */
+
+  /**
+   * 给 Promise 套一个超时。
+   * 运行环境没有 setTimeout 时（部分 JS 引擎不提供），直接返回原 Promise，
+   * 即「不设超时」——宁可慢一点，也不让测速本身报错。
+   */
+  _raceTimeout(promise, ms, label) {
+    let canTimer = false;
+    try {
+      canTimer = typeof setTimeout === "function";
+    } catch (e) {
+      canTimer = false;
+    }
+    if (!canTimer) return promise;
+
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let timer = null;
+      try {
+        timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          reject(new Error((label || "测速") + " 超时"));
+        }, ms);
+      } catch (e) {
+        // 定时器不可用：退化为不设超时
+        resolve(promise);
+        return;
+      }
+      promise.then(
+        (v) => {
+          if (done) return;
+          done = true;
+          try {
+            clearTimeout(timer);
+          } catch (e) {
+            /* ignore */
+          }
+          resolve(v);
+        },
+        (e) => {
+          if (done) return;
+          done = true;
+          try {
+            clearTimeout(timer);
+          } catch (e2) {
+            /* ignore */
+          }
+          reject(e);
+        }
+      );
+    });
+  }
+
+  /**
+   * 把「HTTP 状态 + code + 耗时」折算成排序权重（越小越好，-1 = 不可用）。
+   *  · 200 + code=200        → 原始耗时（最理想，实测分流域名即此形态）
+   *  · 200 但 code 非 200    → 耗时 + 400（通但载荷异常）
+   *  · 401/403               → 耗时 + 1200（通但匿名被拒，官方直连常见）
+   *  · 其它 4xx              → 耗时 + 1500（通但口径不符，仍可兜底）
+   *  · 0（网络异常/超时）/5xx → -1（不可用）
+   */
+  _probeWeight(status, code, ms) {
+    const cost = ms >= 0 ? ms : 0;
+    if (!status) return -1;
+    if (status >= 500) return -1;
+    if (status === 200) return code === 200 ? cost : cost + 400;
+    if (status === 401 || status === 403) return cost + 1200;
+    if (status >= 400 && status < 500) return cost + 1500;
+    return cost + 800;
+  }
+
+  /** 探测单条线路：GET {host}/status.json（无需签名、无需登录） */
+  async _probeOne(line, idx) {
+    const start = new Date().getTime();
+    const url = line.host + PICA_PROBE_PATH;
+    try {
+      const res = await this._raceTimeout(
+        Network.get(url, {
+          "user-agent": PICA_UA,
+          accept: "application/json, text/plain, */*",
+          "accept-language": "zh-CN,zh;q=0.9",
+          referer: PICA_WEB + "/"
+        }),
+        PICA_PROBE_TIMEOUT,
+        line.name
+      );
+      const ms = Math.max(0, new Date().getTime() - start);
+      const status = res && typeof res.status === "number" ? res.status : 0;
+
+      let code = 0;
+      const text = this._s(res && res.body).trim();
+      if (text) {
+        try {
+          code = this._num(this._field(this._obj(JSON.parse(text)), "code"), 0);
+        } catch (e) {
+          code = 0;
+        }
+      }
+      return { idx: idx, weight: this._probeWeight(status, code, ms), ms: ms, status: status };
+    } catch (e) {
+      return { idx: idx, weight: -1, ms: -1, status: 0 };
+    }
+  }
+
+  /**
+   * 并发测速所有候选线路（互不阻塞，谁先回谁算谁的）。
+   * 结果写入 _lineMs / _probeAt / _probeOK，最优者同步到 _lineBest 并落盘。
+   *
+   * 关键：不等「最慢的那条」。首条可用线路回来后只再等 PICA_PROBE_GRACE 毫秒就收口，
+   * 用已到的结果定案（避免一条慢线路把首次请求拖满超时）；后到的结果仍会补写
+   * _lineMs，供下一次排序使用。
+   */
+  async _doProbe() {
+    const lines = PICA_LINES;
+    const total = lines.length;
+    const weights = [];
+
+    let best = -1;
+    let bestW = 0;
+    let settled = 0;
+    let done = false;
+    let graceTimer = null;
+    let open = null;
+    const gate = new Promise((res) => {
+      open = res;
+    });
+
+    const publish = () => {
+      if (done) return;
+      done = true;
+      if (graceTimer) {
+        try {
+          clearTimeout(graceTimer);
+        } catch (e) {
+          /* ignore */
+        }
+        graceTimer = null;
+      }
+
+      this._lineMs = weights;
+      this._probeAt = new Date().getTime();
+
+      if (best >= 0) {
+        this._probeOK = true;
+        this._lineBest = best;
+        this._lineIdx = best;
+        this._lineFails[best] = 0;
+        this._saveLine(lines[best].id);
+      } else {
+        // 全部超时 / 全部 5xx：保留记忆线路，请求按原顺序回退，不阻塞
+        this._probeOK = false;
+      }
+
+      if (open) open();
+    };
+
+    const take = (r) => {
+      settled++;
+      if (r) {
+        weights[r.idx] = r.weight >= 0 ? r.weight : -1;
+        if (r.weight >= 0) {
+          if (best < 0 || r.weight < bestW) {
+            best = r.idx;
+            bestW = r.weight;
+          }
+          if (!graceTimer && !done) {
+            try {
+              graceTimer = setTimeout(publish, PICA_PROBE_GRACE);
+            } catch (e) {
+              graceTimer = null;
+            }
+          }
+        }
+      }
+      if (settled >= total) publish();
+    };
+
+    for (let i = 0; i < total; i++) {
+      // _probeOne 内部已 catch 全部异常，这里再挂一个失败兜底，保证 settled 一定推进
+      this._probeOne(lines[i], i).then(take, () => take(null));
+    }
+
+    await gate;
+    return this._lineBest;
+  }
+
+  /** 启动（或复用）一次测速；不阻塞调用方 */
+  _startProbe() {
+    if (this._probing) return this._probing;
+    const p = this._doProbe();
+    this._probing = p;
+    p.then(
+      () => {
+        if (this._probing === p) this._probing = null;
+      },
+      () => {
+        if (this._probing === p) this._probing = null;
+      }
+    );
+    return p;
+  }
+
+  /**
+   * 确保有一条「可用首选线路」。
+   *  · 缓存有效（10 分钟）→ 零开销直接返回；
+   *  · 已有记忆线路（cookie / 进程内存）→ 后台测速预热，本次请求立刻用旧线路发出；
+   *  · 冷启动（没有任何记忆）→ 等这次测速（内部有 grace 早收口，约「最快线路 + 180ms」）；
+   *  · force = 手动刷新线路 → 等测速结果。
+   * @param {boolean} force 强制重测
+   */
+  async _ensureLine(force) {
+    if (!this._lineRestored) {
+      this._lineRestored = true;
+      this._restoreLine();
+    }
+
+    const now = new Date().getTime();
+    if (!force && this._probeAt > 0) {
+      const keep = this._probeOK ? PICA_PROBE_KEEP : PICA_PROBE_RETRY;
+      if (now - this._probeAt < keep) return this._lineBest;
+    }
+
+    if (this._probing) {
+      // 已有测速在跑：冷启动（还没有任何可用线路）时共享这次结果，
+      // 已有记忆线路则不等待，直接用旧线路发请求。
+      if (force || this._lineBest < 0) {
+        try {
+          await this._probing;
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      return this._lineBest;
+    }
+
+    if (!force && this._lineBest >= 0) {
+      // 有线可用 → 后台预热，绝不让测速拖慢当前这屏数据
+      this._startProbe();
+      return this._lineBest;
+    }
+
+    await this._startProbe();
+    return this._lineBest;
+  }
+
+  /** 手动触发重新测速（连续失败时内部也会走到这里） */
+  async refreshLines() {
+    return await this._ensureLine(true);
+  }
+
+  /** 线路尝试顺序：首选 → 其余按测速权重升序 → 未测出的按原顺序垫底 */
+  _lineOrder() {
+    const total = PICA_LINES.length;
+    const out = [];
+    const used = [];
+    const push = (i) => {
+      if (i >= 0 && i < total && !used[i]) {
+        used[i] = true;
+        out.push(i);
+      }
+    };
+
+    push(this._lineBest);
+
+    const rest = [];
+    for (let i = 0; i < total; i++) {
+      if (used[i]) continue;
+      const w = this._lineMs[i];
+      rest.push({
+        i: i,
+        w: typeof w === "number" && w >= 0 ? w : 9007199254740991,
+        o: i
+      });
+    }
+    rest.sort((a, b) => (a.w === b.w ? a.o - b.o : a.w - b.w));
+    for (let k = 0; k < rest.length; k++) push(rest[k].i);
+
+    return out;
+  }
+
+  /** 记录一次线路硬失败；首选线路连挂 2 次即作废测速缓存，下次请求重测 */
+  _noteLineFail(idx) {
+    if (idx < 0) return;
+    const n = this._num(this._lineFails[idx], 0) + 1;
+    this._lineFails[idx] = n;
+    if (idx === this._lineBest && n >= 2) {
+      this._lineFails[idx] = 0;
+      this._probeAt = 0;
+      this._probeOK = false;
+    }
+  }
+
+  /** 落盘最优线路（cookie，值 = 线路 id） */
+  _saveLine(id) {
+    const v = this._s(id).trim();
+    if (!v) return;
+    PICA_LINE_MEM = -1;
+    for (let i = 0; i < PICA_LINES.length; i++) {
+      if (PICA_LINES[i].id === v) {
+        PICA_LINE_MEM = i;
+        break;
+      }
+    }
+    try {
+      Network.setCookies(PICA_WEB + "/", [
+        { name: PICA_LINE_COOKIE, value: v, domain: "bikawebapp.com" }
+      ]);
+    } catch (e) {
+      // 落盘失败不影响本次会话（进程内存里仍有最优线路）
+    }
+  }
+
+  /** 恢复上次的最优线路：cookie → 进程内存 → 无（0 开销，读不到就走测速） */
+  _restoreLine() {
+    let id = "";
+    const urls = [PICA_WEB + "/", PICA_WEB];
+    for (let u = 0; u < urls.length && !id; u++) {
+      try {
+        const list = this._arr(Network.getCookies(urls[u]));
+        for (let i = 0; i < list.length; i++) {
+          if (this._s(this._field(list[i], "name")) === PICA_LINE_COOKIE) {
+            id = this._s(this._field(list[i], "value")).trim();
+            if (id) break;
+          }
+        }
+      } catch (e) {
+        // 读 cookie 失败按「无缓存」处理，交给测速
+      }
+    }
+
+    let idx = -1;
+    if (id) {
+      for (let i = 0; i < PICA_LINES.length; i++) {
+        if (PICA_LINES[i].id === id) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) {
+      const m = this._num(PICA_LINE_MEM, -1);
+      if (m >= 0 && m < PICA_LINES.length) idx = m;
+    }
+    if (idx >= 0) {
+      this._lineBest = idx;
+      this._lineIdx = idx;
+    }
+  }
+
   /**
    * 统一请求：自带签名、线路回退、错误码归一。
    * @returns {Promise<{status:number, json:object|null}>}
@@ -438,15 +849,21 @@ class PicaSource extends ComicSource {
     const soft401 = !!(opts && opts.soft401);
 
     const token = this._token();
-    const total = PICA_LINES.length;
-    const start = ((this._lineIdx % total) + total) % total;
+
+    // 首次请求 / 缓存过期 / 连续失败后：并发测速选优（命中缓存时零开销）。
+    // 测速本身不会抛错，全部失败也只是退回原顺序，绝不阻塞正常请求。
+    await this._ensureLine(false);
+
+    // 测速结果决定的尝试顺序：首选最快线路 → 其余按耗时升序 → 未测出的按原顺序
+    const order = this._lineOrder();
+    const total = order.length;
 
     let lastMsg = "";
     /** 已登录却只拿到 200 + 无 data 的线路（签名/鉴权被降级），不记为可用线路 */
     const emptyLines = [];
 
     for (let n = 0; n < total; n++) {
-      const idx = (start + n) % total;
+      const idx = order[n];
       const line = PICA_LINES[idx];
       const url = line.host + p;
 
@@ -463,12 +880,14 @@ class PicaSource extends ComicSource {
         // 签名/配置类错误不该继续换线路，直接抛出
         if (msg.indexOf("Convert") >= 0 || msg.indexOf("签名") >= 0) throw e;
         lastMsg = line.name + " " + (msg || "网络异常");
+        this._noteLineFail(idx);
         continue;
       }
 
       const status = res && typeof res.status === "number" ? res.status : 0;
       if (this._lineDead(status)) {
         lastMsg = line.name + " HTTP " + status;
+        this._noteLineFail(idx);
         continue;
       }
 
@@ -483,6 +902,7 @@ class PicaSource extends ComicSource {
       }
       if (!json || typeof json !== "object") {
         lastMsg = line.name + " 响应不是 JSON（HTTP " + status + "）";
+        this._noteLineFail(idx);
         continue;
       }
 
@@ -514,7 +934,23 @@ class PicaSource extends ComicSource {
       this._lineIdx = idx;
       this._lastLine = line.name;
       this._lastStatus = status;
+      this._failStreak = 0;
+      this._lineFails[idx] = 0;
+      // 实测能跑通的线路就是当前最优：晋升为首选并落盘，
+      // 这样即使测速把某条线路排在前面、实际请求却被它挡下，也不会每次都先撞一次墙。
+      if (idx !== this._lineBest) {
+        this._lineBest = idx;
+        this._saveLine(line.id);
+      }
       return { status: status, json: json };
+    }
+
+    // 整轮全部线路失败：连续两次即作废测速缓存，下一次请求重新测速选线
+    this._failStreak = this._num(this._failStreak, 0) + 1;
+    if (this._failStreak >= 2) {
+      this._failStreak = 0;
+      this._probeAt = 0;
+      this._probeOK = false;
     }
 
     if (soft401) {
@@ -532,14 +968,14 @@ class PicaSource extends ComicSource {
           "）。" +
           emptyLines.join("、") +
           " 均只返回 code=200 而无 data，通常是该线路把签名/鉴权降级、账号权限不足或内容不可见；" +
-          "请先在源设置里换一条线路重试。"
+          "已自动换线路重试仍如此，请重新登录或稍后再试。"
       );
     }
 
     throw new Error(
       "哔咔漫画：所有线路均不可用（最后错误：" +
         (lastMsg || "未知") +
-        "）。可在源设置里换线路，或确认当前网络能访问 picaapi 分流域名。"
+        "）。下次请求会自动重新测速选线；请确认当前网络能访问 picaapi 分流域名。"
     );
   }
 
