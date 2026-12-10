@@ -38,5 +38,13 @@
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/pica.js",
     "version": "1.0.0",
     "description": "哔咔漫画（bikawebapp.com）在线漫画源：PicaWeb 网页版接口，最近更新、浏览榜、最多喜欢，支持多线路自动切换与自定义接口地址、分类筛选、搜索、详情与章节阅读，需登录账号。"
+  },
+  {
+    "name": "禁漫天堂",
+    "key": "jmcomic",
+    "fileName": "sources/jmcomic.js",
+    "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/jmcomic.js",
+    "version": "1.0.0",
+    "description": "禁漫天堂（18comic.vip / 18comic.org / jmcomic.me 等镜像）在线漫画源：走 APP 接口（同域 JSON），多候选域名并发测速切换与失败回退，最近更新、总排行、最多喜欢，支持自定义入口与图床、分类筛选、搜索、详情与章节阅读；R-18 内容，需自行确认年龄与所在地法规。"
   }
 ]
