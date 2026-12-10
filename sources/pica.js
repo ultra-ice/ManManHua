@@ -11,6 +11,10 @@
  *           一律被服务端降级为「200 + 无 data」的问题；token 增加进程级内存副本，
  *           跨实例/跨请求稳定注入 authorization；已登录时的空 data 改为换线路重试，
  *           并区分「未登录」与「已登录但受限」两种提示。
+ *   v1.0.3：浏览榜 /comics/leaderboard 在部分线路对有效 token 也回 401（同一 token
+ *           访问 /comics、详情、章节均正常），改为 soft401 处理：按参数与前端完全一致
+ *           （tt/ct，不再带 page）→ 逐线路重试 → 仍被拒则降级为「最多观看」，
+ *           不再整栏抛 Login expired。
  *
  * 【一、站点形态：纯 SPA，无 HTML 可解析】
  *  入口页只有 3.7 KB 的挂载壳（<div id="root"> + boot-guardian），
@@ -210,7 +214,7 @@ class PicaSource extends ComicSource {
 
   key = "pica";
 
-  version = "1.0.2";
+  version = "1.0.3";
 
   minAppVersion = "1.16.0";
 
@@ -425,10 +429,13 @@ class PicaSource extends ComicSource {
    * 统一请求：自带签名、线路回退、错误码归一。
    * @returns {Promise<{status:number, json:object|null}>}
    */
-  async _api(method, pathWithQuery, body) {
+  async _api(method, pathWithQuery, body, opts) {
     const m = this._s(method).toUpperCase() || "GET";
     const p = this._s(pathWithQuery);
     if (!p) throw new Error("哔咔漫画：接口路径为空");
+    // soft401：该接口并非全站必需（如浏览榜），401 只当作「这条线路/接口不可用」，
+    // 换线路继续；全部 401 时抛带标记的错误，由调用方降级，而不是判成 token 过期。
+    const soft401 = !!(opts && opts.soft401);
 
     const token = this._token();
     const total = PICA_LINES.length;
@@ -481,6 +488,11 @@ class PicaSource extends ComicSource {
 
       const code = this._num(this._field(json, "code"), 0);
       if (code === 401) {
+        // soft401 接口：不把 401 解释成「登录过期」，换下一条线路再试
+        if (soft401) {
+          lastMsg = line.name + " 401 未授权";
+          continue;
+        }
         // 登录态失效由宿主自动重登；未登录则给出可读提示
         if (token) throw new Error("Login expired");
         throw new Error(
@@ -505,6 +517,14 @@ class PicaSource extends ComicSource {
       return { status: status, json: json };
     }
 
+    if (soft401) {
+      const e = new Error(
+        "哔咔漫画：该接口在当前线路上未授权（" + p + "，最后错误：" + (lastMsg || "未知") + "）"
+      );
+      e.picaSoft401 = true;
+      throw e;
+    }
+
     if (emptyLines.length) {
       throw new Error(
         "哔咔漫画：已登录但接口仍返回空数据（" +
@@ -524,8 +544,8 @@ class PicaSource extends ComicSource {
   }
 
   /** GET 快捷方法 */
-  async _apiGet(pathWithQuery) {
-    const r = await this._api("GET", pathWithQuery, null);
+  async _apiGet(pathWithQuery, opts) {
+    const r = await this._api("GET", pathWithQuery, null, opts);
     return r.json;
   }
 
@@ -882,28 +902,61 @@ class PicaSource extends ComicSource {
     {
       /**
        * 浏览榜：GET /comics/leaderboard?tt=<H24|D7|D30>&ct=VC
-       * 一次请求给一个时间段的整榜，故拆成「24小时 / 7天 / 30天」三组。
+       * 前端对该接口只允许 tt / ct 两个参数（不传 page），此处保持一致。
+       * 注意：该接口在部分分流域名上会对**有效 token** 也回 401，所以走 soft401：
+       *   逐线路重试 → 全部被拒则降级成「最多观看」，不把栏目整块打挂、
+       *   也不误报「Login expired」。
        */
       title: "哔咔漫画·浏览榜",
       type: "multiPartPage",
       load: async () => {
         const parts = [];
+        let denied = 0;
         for (let i = 0; i < PICA_RANK_TABS.length; i++) {
           const tt = PICA_RANK_TABS[i][0];
           const label = PICA_RANK_TABS[i][1];
-          const json = await this._apiGet(
-            "/comics/leaderboard?tt=" + tt + "&ct=VC&page=1"
-          );
-          const data = this._data(json, "/comics/leaderboard");
-          const comics = this._collectComics(this._comicDocs(data).docs);
-          if (!comics.length) continue;
-          parts.push({
-            title: label + "榜",
-            comics: comics,
-            viewMore: null
-          });
+          try {
+            const json = await this._apiGet(
+              "/comics/leaderboard?tt=" + tt + "&ct=VC",
+              { soft401: true }
+            );
+            const data = this._data(json, "/comics/leaderboard");
+            const comics = this._collectComics(this._comicDocs(data).docs);
+            if (comics.length) {
+              parts.push({
+                title: label + "榜",
+                comics: comics,
+                viewMore: null
+              });
+            }
+          } catch (e) {
+            if (e && e.picaSoft401) {
+              denied++;
+              continue;
+            }
+            throw e;
+          }
         }
-        return parts;
+        if (parts.length) return parts;
+
+        // 三个时间段全被拒：用「最多观看」降级，保证栏目仍可浏览
+        let fb = null;
+        try {
+          fb = await this._loadList("/comics?s=vd", 1);
+        } catch (e) {
+          // 连降级接口都不可用（例如整站未登录），宁可空栏目也不要弹错
+          return [];
+        }
+        if (fb && fb.comics.length) {
+          return [
+            {
+              title: denied ? "最多观看（榜单接口受限）" : "最多观看",
+              comics: fb.comics,
+              viewMore: null
+            }
+          ];
+        }
+        return [];
       }
     },
     {
