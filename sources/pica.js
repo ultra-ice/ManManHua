@@ -6,9 +6,11 @@
  * 解析方式：2026-12 线上实测（curl 抓入口 + 反查前端 bundle + 复现签名算法 + 逐接口探测）
  *
  * 标识：key = "pica"，脚本文件 sources/pica.js，类名 PicaSource。
- *   v1.0.1：把原先的 bika 标识（key / 文件名 / 类名 / 常量前缀 / cookie 键）统一为 pica，
- *           解析、签名、多线路回退与登录逻辑零改动。站点真实域名 bikawebapp.com
- *           与 manhuabika.com 属于站点本身，按原样保留。
+ *   v1.0.1：把原先的 bika 标识（key / 文件名 / 类名 / 常量前缀 / cookie 键）统一为 pica。
+ *   v1.0.2：修复签名漏掉 query 导致带参接口（/comics?s=dd、leaderboard、eps 等）
+ *           一律被服务端降级为「200 + 无 data」的问题；token 增加进程级内存副本，
+ *           跨实例/跨请求稳定注入 authorization；已登录时的空 data 改为换线路重试，
+ *           并区分「未登录」与「已登录但受限」两种提示。
  *
  * 【一、站点形态：纯 SPA，无 HTML 可解析】
  *  入口页只有 3.7 KB 的挂载壳（<div id="root"> + boot-guardian），
@@ -40,9 +42,14 @@
  *     app-platform: android time: <秒级时间戳>       nonce: <32 位小写 hex>
  *     image-quality: 1      signature: <HMAC-SHA256>
  *  签名原文（整体转小写）= path + time + nonce + method + 固定后缀
- *      path  = 接口路径，去掉前导 "/"，**不含 query**
+ *      path  = 接口路径，去掉前导 "/"，**必须包含 query 原串**（v1.0.2 修正）
  *      method= 大写 HTTP 方法
  *      后缀  = "C69BAF41DA5ABD1FFEDC6D2FEA56B"
+ *  实测证据（同一 URL，只改签名覆盖范围）：
+ *     /comics?page=1&s=dd  签「含 query」→ 401 1005（签名通过、只是未登录）
+ *                          签「不含 query」→ 200 {"code":200,"message":"success"}（无 data）
+ *     /comics/5827/eps?page=1、/comics/leaderboard?tt=H24&ct=VC 表现完全相同。
+ *     这正是「登录后 /comics?s=dd 仍报没有返回数据」的根因。
  *  HMAC 密钥为前端内置常量，经其自定义解码（base64 → 按 "PicaWeb2025" 播种的
  *  Fisher-Yates 置乱 → 逐字符 XOR 42 → base64）还原后得到，本源直接内置明文。
  *  实测证据（同一 URL 只改签名）：
@@ -153,6 +160,13 @@ const PICA_UA =
 /** token 落在入口域 cookie 上（Venera 会按源持久化 cookie jar） */
 const PICA_TOKEN_COOKIE = "pica_token";
 
+/**
+ * token 的进程内副本。
+ * 放在类外，是为了在宿主重建源实例（或同一脚本被重新求值）时仍能读到 token，
+ * 避免「登录成功了，但业务请求又变成未登录」这种状态丢失。
+ */
+let PICA_TOKEN_MEM = "";
+
 /** 列表排序白名单（前端同样只接受这 4 个值） */
 const PICA_SORTS = ["dd", "da", "ld", "vd"];
 const PICA_SORT_TEXT = {
@@ -196,7 +210,7 @@ class PicaSource extends ComicSource {
 
   key = "pica";
 
-  version = "1.0.1";
+  version = "1.0.2";
 
   minAppVersion = "1.16.0";
 
@@ -223,6 +237,11 @@ class PicaSource extends ComicSource {
 
   /** /categories 缓存：null=未取过，[]=取失败（不拦截） */
   _cats = null;
+
+  /** 最近一次成功请求所用的线路名与状态码（用于错误提示定位） */
+  _lastLine = "";
+
+  _lastStatus = 0;
 
   /* ================================================================
    * 安全工具
@@ -345,9 +364,10 @@ class PicaSource extends ComicSource {
     const ts = String(Math.floor(new Date().getTime() / 1000));
     const nonce = this._nonce();
 
+    // 签名原文 = 完整 path + query（去掉前导 "/"），**不能截掉 query**。
+    // 实测：同一请求只把 query 从签名里去掉，服务端立刻降级成
+    //   200 {"code":200,"message":"success"}（无 data）——带参接口全部读不到数据。
     let p = this._s(pathWithQuery);
-    const qi = p.indexOf("?");
-    if (qi >= 0) p = p.slice(0, qi);
     while (p.charAt(0) === "/") p = p.slice(1);
 
     const raw = (p + ts + nonce + m + PICA_SIG_SUFFIX).toLowerCase();
@@ -413,7 +433,10 @@ class PicaSource extends ComicSource {
     const token = this._token();
     const total = PICA_LINES.length;
     const start = ((this._lineIdx % total) + total) % total;
+
     let lastMsg = "";
+    /** 已登录却只拿到 200 + 无 data 的线路（签名/鉴权被降级），不记为可用线路 */
+    const emptyLines = [];
 
     for (let n = 0; n < total; n++) {
       const idx = (start + n) % total;
@@ -432,13 +455,13 @@ class PicaSource extends ComicSource {
         const msg = this._s(e && e.message);
         // 签名/配置类错误不该继续换线路，直接抛出
         if (msg.indexOf("Convert") >= 0 || msg.indexOf("签名") >= 0) throw e;
-        lastMsg = msg || "网络异常";
+        lastMsg = line.name + " " + (msg || "网络异常");
         continue;
       }
 
       const status = res && typeof res.status === "number" ? res.status : 0;
       if (this._lineDead(status)) {
-        lastMsg = "HTTP " + status;
+        lastMsg = line.name + " HTTP " + status;
         continue;
       }
 
@@ -452,7 +475,7 @@ class PicaSource extends ComicSource {
         }
       }
       if (!json || typeof json !== "object") {
-        lastMsg = "响应不是 JSON（HTTP " + status + "）";
+        lastMsg = line.name + " 响应不是 JSON（HTTP " + status + "）";
         continue;
       }
 
@@ -467,8 +490,30 @@ class PicaSource extends ComicSource {
         );
       }
 
+      // 已登录却只拿到 {"code":200,"message":"success"}（没有 data）：
+      // 说明这条线路把签名/鉴权降级了，换下一条，且不要把这条记成可用线路。
+      const d = this._field(json, "data");
+      if (token && (d === undefined || d === null)) {
+        emptyLines.push(line.name);
+        lastMsg = line.name + " 返回空 data（HTTP " + status + "）";
+        continue;
+      }
+
       this._lineIdx = idx;
+      this._lastLine = line.name;
+      this._lastStatus = status;
       return { status: status, json: json };
+    }
+
+    if (emptyLines.length) {
+      throw new Error(
+        "哔咔漫画：已登录但接口仍返回空数据（" +
+          p +
+          "）。" +
+          emptyLines.join("、") +
+          " 均只返回 code=200 而无 data，通常是该线路把签名/鉴权降级、账号权限不足或内容不可见；" +
+          "请先在源设置里换一条线路重试。"
+      );
     }
 
     throw new Error(
@@ -506,10 +551,28 @@ class PicaSource extends ComicSource {
 
     const d = this._field(j, "data");
     if (d === undefined || d === null) {
+      const token = this._token();
+      const line = this._lastLine || "未知";
+      const st = this._lastStatus || 0;
+      if (!token) {
+        throw new Error(
+          "哔咔漫画：接口没有返回数据（" +
+            label +
+            "，线路：" +
+            line +
+            "）。当前未登录：该站未登录时会把 data 清空，请先在源详情页的「账号」里登录后重试。"
+        );
+      }
       throw new Error(
         "哔咔漫画：接口没有返回数据（" +
           label +
-          "）。该站未登录时会把 data 清空，请先在「账号」里登录；若已登录，可能是线路被限制或内容不存在。"
+          "）。已携带 token（长度 " +
+          token.length +
+          "），线路 " +
+          line +
+          " 返回 HTTP " +
+          st +
+          " + code=200 但无 data，说明该线路降级了签名/鉴权、或账号权限不足/内容不可见；请换线路或重新登录。"
       );
     }
     return d;
@@ -519,22 +582,34 @@ class PicaSource extends ComicSource {
    * 账号（token 存 cookie + 内存）
    * ================================================================ */
 
+  /**
+   * 取 token：内存（实例）→ 进程内存 → cookie（多种 URL 形态，兼容 cookie 落盘差异）。
+   * 任一处读到即回填，保证跨请求、跨实例都能带上 authorization。
+   */
   _token() {
     if (this._tokenCache) return this._tokenCache;
-    try {
-      const list = this._arr(Network.getCookies(PICA_WEB + "/"));
-      for (let i = 0; i < list.length; i++) {
-        const c = list[i];
-        if (this._s(this._field(c, "name")) === PICA_TOKEN_COOKIE) {
-          const v = this._s(this._field(c, "value"));
-          if (v) {
-            this._tokenCache = v;
-            return v;
+    if (PICA_TOKEN_MEM) {
+      this._tokenCache = PICA_TOKEN_MEM;
+      return PICA_TOKEN_MEM;
+    }
+    const urls = [PICA_WEB + "/", PICA_WEB, PICA_WEB + "/login/"];
+    for (let u = 0; u < urls.length; u++) {
+      try {
+        const list = this._arr(Network.getCookies(urls[u]));
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i];
+          if (this._s(this._field(c, "name")) === PICA_TOKEN_COOKIE) {
+            const v = this._s(this._field(c, "value"));
+            if (v) {
+              this._tokenCache = v;
+              PICA_TOKEN_MEM = v;
+              return v;
+            }
           }
         }
+      } catch (e) {
+        // 读取 cookie 失败按未登录处理
       }
-    } catch (e) {
-      // 读取 cookie 失败按未登录处理
     }
     return "";
   }
@@ -543,6 +618,7 @@ class PicaSource extends ComicSource {
     const t = this._s(token);
     if (!t) return;
     this._tokenCache = t;
+    PICA_TOKEN_MEM = t;
     try {
       Network.setCookies(PICA_WEB + "/", [
         { name: PICA_TOKEN_COOKIE, value: t, domain: "bikawebapp.com" }
@@ -554,6 +630,7 @@ class PicaSource extends ComicSource {
 
   _clearToken() {
     this._tokenCache = "";
+    PICA_TOKEN_MEM = "";
     try {
       Network.deleteCookies(PICA_WEB + "/");
     } catch (e) {
