@@ -55,7 +55,11 @@
  *      若真机上图序错乱，把 _scrambleNum 里的 charCodeAt 换成 parseInt(x, 16) 再试。
  *
  * 【五、待实测清单（真机首次接入时逐条确认）】
- *  1. 域名连通性：8 个内置候选在 2026-12 实测已全部失效（见 §七），实际可用入口
+ *  0. 先选「线路类型」：
+ *     · 想在当前网络立刻可用 → 选「只用网页线路」（走 jcomic.net，无需账号、无需 AES）；
+ *     · 想两条都试 → 保持「自动」：接口全挂会自动降级网页，并记忆 10 分钟；
+ *     · 只排查接口 → 选「只用接口线路」。
+ *  1. 接口域连通性：8 个内置候选在 2026-12 实测已全部失效（见 §七），实际可用入口
  *     只能来自「发布页自动发现」或「自定义 apiBase/反代」；发布页发现的域名一律视为
  *     「未核验」，只作补充候选。
  *  2. 网页域（18comic.vip 等）是否与镜像域一样接受 APP 头并返回 JSON —— 本源按「是」实现；
@@ -65,6 +69,11 @@
  *  5. 图床是否校验 Referer / X-Requested-With：本源默认两者都带，可用开关关掉 Referer。
  *  6. 详情页 web URL 形态：本源按 /album/<id> 拼接，仅影响「用浏览器打开」，不影响解析。
  *  7. 未登录可读范围：部分作品需登录，401 会给出「需要登录」提示，而不是当作线路故障。
+ *  8. 网页线路图床：2026-12 实测 img.jcomic.net 的直链全部返回 S3 NoSuchKey
+ *     （对象不存在），页面里另带 images.jcomic.net 的**签名**地址（data-fallback，60 秒有效）。
+ *     默认仍用直链（与原站网页一致）；若真机图裂，打开设置「网页线路图片用签名地址」再试。
+ *  9. 网页站标题里含 `|`、全角符号、假名时能否用 encodeURIComponent 访问 —— 本源统一编码，
+ *     若某部作品报 404，多半是这些特殊字符的服务端解码差异，需看实际 URL。
  *
  * 【六、HTTP 200 但响应体不是 JSON 时怎么判（v1.0.0 修订新增）】
  *  站点各域名（尤其网页域与被风控的镜像）会用 200 直接回网页，JSON.parse 只会抛
@@ -114,13 +123,29 @@
  *    imgBase    自定义图床（图床与接口域通常不是同一个）
  *    refreshDomains 全挂时从发布页补候选（默认开；结果缓存 6 小时）
  *
- *  → 网页 HTML 兜底：**评估后决定不实现**（保持 JSON 主流程）。原因：
- *    网页版列表/详情/章节是 Vue 渲染 + 图片切块懒加载，需要页码表与打乱参数；
- *    而当前能拿到的 200-HTML 全是停放页/CF 盾（没有真实网页可核对选择器）。
- *    若将来要加，需先用真机抓包确认：列表卡片的 class/属性、详情页章节表结构、
- *    阅读页页码表与「切片打乱」参数，再在 comic.loadInfo/loadEp 里按 flag 分支。
+ * 【八、网页 HTML 线路（2026-12-10 第二轮实测后新增）】
+ *  上一版判断「网页 HTML 兜底不做」，是因为当时能拿到的 200-HTML 全是停放页/CF 盾。
+ *  这一轮换了个思路：**同内容的另一个站群其实一直是通的** ——
  *
- * 【八、变更记录】
+ *   jcomic.net（HTML 站点，非 18comic 的接口域）
+ *     · 列表   GET /cat/<分类>            分页 /cat/<分类>/<n>，每页 20 条
+ *     · 搜索   GET /search/<关键词>       分页 /search/<关键词>/<n>
+ *     · 详情   GET /eps/<作品名>          章节 = /page/<作品名>/<话号>
+ *     · 阅读   GET /page/<作品名>/<话号>  img.comic-thumb，前 3 张给 src、其余给 data-src
+ *     · 图片   https://img.jcomic.net/...，需要 Referer: https://jcomic.net/
+ *     · 无需登录、无需 token 头、无 AES 加密，纯网页解析
+ *
+ *  所以这一版把它做成**并列的第二条线路族群**（不是替代品）：
+ *   · 作品 id 以 `w_` 开头 → 表示「来自网页线路」，与接口线路的数字 id 互不冲突；
+ *   · 接口 8 条全挂时按设置自动降级到网页线路（auto），也可强制只用网页（web）；
+ *   · 降级结果记忆 10 分钟，期间列表/详情/章节**直接走网页**，
+ *     不再每次都先去撞 8 个已失效域名（这是「被失效域名卡住」的真正解法）。
+ *
+ *  → 注意：jcomic.net 是**第三方聚合站**，不是 18comic 官方镜像：
+ *    内容同源但分类口径、排行、作品 id 都不同；可用性由第三方决定，需自行核验。
+ *    分类映射见 JM_WEB_CATS，「总排行 / 最多喜欢」在该站不存在（只能退化为最近更新）。
+ *
+ * 【九、变更记录】
  *  v1.0.0 首版：多候选域名 + 并发测速选优 + 失败回退 + 自定义入口/图床；
  *         分类 / 搜索 / 详情 / 章节 / 图片全套解析；章节统一「旧 → 新」；
  *         与仓库其余 5 源统一 version 1.0.0、3 栏 explore、「禁漫天堂·」前缀。
@@ -151,6 +176,15 @@
  *         ⑥ 新增 apiPrefix（接口路径前缀）配置，配合 apiBase 支持反代挂子路径；
  *         ⑦ 内置线路表按实测重排并标注 kind（web / legacy），旧镜像保留但排后；
  *         ⑧ 报告见 §七：cdn* 镜像族已全部失效（待售/广告跳转/404），改为发布页发现为主。
+ *  v1.0.0 修订三（网页 HTML 线路 + 三类主因定位）：
+ *         ① 新增 jcomic.net 网页线路（/cat /search /eps /page），与接口线路并列；
+ *            作品 id 用 `w_` 前缀区分，章节 id 用 `w_` 前缀，图片 referer 自动切到该站；
+ *         ② 新增 webMode（auto / web / off）与 webBase（自定义网页入口）两个设置；
+ *         ③ 接口全挂 → 自动降级网页并记忆 10 分钟，期间直接走网页，不再重复空转 8 条死线；
+ *         ④ 广告跳转页判定补「meta refresh / window.location 跳外站」两种形态；
+ *         ⑤ HTTP 404 的文案点明「该域只提供网页路径（/cat、/eps），没有 /setting 接口」；
+ *         ⑥ 网络层归因补 host lookup / socket / connection closed / unreachable 等文本特征；
+ *         ⑦ 全挂报错在「多数线路是 HTML/待售/404」时直接提示改用 webMode=web。
  * ==================================================================
  */
 
@@ -194,6 +228,68 @@ const JM_LINES = [
  * 或更省事：在源设置里填「自定义入口地址」。
  * 形如 { id: "custom_1", name: "自建·xxx", host: "https://xxx", kind: "api" }
  */
+
+/* ================================================================
+ * 网页路线（HTML 解析）—— 与上面的 JSON 接口线路并列的另一条通路
+ * ----------------------------------------------------------------
+ * 2026-12-10 实测：上面 8 条接口线路在本机与真机上全部不可用
+ * （待售页 / 广告跳转 / 404 / DNS-TLS 失败 / CF 盾），而 jcomic.net
+ * 这个**同内容的第三方 HTML 站**一直是 200 且结构稳定。
+ *
+ * 所以这里不做「18comic 网页兜底」（它的网页是 Vue 壳 + CF 盾，
+ * 拿不到真实选择器），而是把 jcomic.net 做成独立的一条网页线路：
+ *   · 纯 HTML，无需 token / AES，HtmlDocument 解析；
+ *   · 作品 id = 作品名（URL 编码），本源统一加 `w_` 前缀避免与数字 id 冲突；
+ *   · 章节 id = 话号，同样加 `w_` 前缀；
+ *   · 图片是绝对地址（img.jcomic.net），必须带 Referer: https://jcomic.net/。
+ *
+ * 若该站换域名：改这里，或在源设置「网页入口地址」里填新域名（优先）。
+ * ================================================================ */
+const JM_WEB_LINES = [
+  { id: "web_jcomic", name: "网页·jcomic.net", host: "https://jcomic.net" }
+];
+
+/** 网页线路作品 / 章节 id 的统一前缀（区分「数字 id = 接口线路」） */
+const JM_WEB_PREFIX = "w_";
+
+/** 网页请求超时（毫秒）：HTML 比接口大，给宽一点 */
+const JM_WEB_TIMEOUT = 10000;
+
+/** 网页线路降级记忆时长（毫秒）：期间列表/详情/章节直接走网页，不再先撞死线 */
+const JM_WEB_KEEP = 10 * 60 * 1000;
+
+/** 网页线路连续失败的冷却（毫秒）：避免网页也挂时每次请求都先试它一遍 */
+const JM_WEB_RETRY = 60 * 1000;
+
+/** 网页站 UA：用桌面 Chrome，站点是传统服务端渲染页面 */
+const JM_WEB_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/**
+ * 接口分类码 → 网页站分类名。
+ * 两边分类口径不同：接口是内容类型（doujin/single/short/...），
+ * 网页站(`/cat/<中文名>`)是主题分区。这里只做**近似映射**，
+ * 映射不到的分类退回「最近更新」（网页站没有对应分区）。
+ * 需要更精确时：把右侧换成该站真实存在的分区名即可（浏览器打开站点看导航）。
+ */
+const JM_WEB_CATS = {
+  doujin: "同人",
+  single: "單行本",
+  short: "短篇",
+  hanman: "WEBTOON",
+  meiman: "歐美",
+  another_cosplay: "Cosplay",
+  "3D": "CG雜圖",
+  another: "長篇",
+  "0": "最近更新",
+  "": "最近更新"
+};
+
+/** 网页线路默认分类（也是「最近更新」的入口，站点上真实存在） */
+const JM_WEB_HOME_CAT = "最近更新";
+
+/** 网页列表卡片选择器（实测：一行一个 div.row.col-lg-4.col-md-6.col-xs-12） */
+const JM_WEB_CARD_SEL = "div.row.col-lg-4.col-md-6.col-xs-12";
 
 /** 发布页（候选域名来源）：用户指定的 18mh 备用页优先，官方 stray 页兜底 */
 const JM_BACKUP_PAGE = "https://18mh.net/index/backup";
@@ -382,12 +478,49 @@ class JmcomicSource extends ComicSource {
       ],
       default: "auto"
     },
+    /**
+     * 线路类型：
+     *   auto = 先用 APP JSON 接口（8 条候选测速），全挂时自动降级到网页线路；
+     *   web  = 只用网页线路（接口域长期失效时选它，省掉每轮的无效探测）；
+     *   off  = 只用接口，不降级（排查接口问题时用）。
+     */
+    webMode: {
+      title: "线路类型（接口 / 网页）",
+      type: "select",
+      options: [
+        { value: "auto", text: "自动（接口优先，全挂转网页）" },
+        { value: "web", text: "只用网页线路（推荐，当前接口域已失效）" },
+        { value: "off", text: "只用接口线路（不降级）" }
+      ],
+      default: "auto"
+    },
+    /**
+     * 网页线路入口：留空用内置 jcomic.net；该站换域名时填新域名即可。
+     * 只填站点根（如 https://jcomic.net），不要带 /cat、/eps 这类具体路径。
+     */
+    webBase: {
+      title: "网页入口地址（留空=jcomic.net）",
+      type: "input",
+      validator: null,
+      default: ""
+    },
     /** 自定义图床：留空 = 用 /setting 返回的 img_host（取不到用内置兜底） */
     imgBase: {
       title: "自定义图床地址（留空自动获取）",
       type: "input",
       validator: null,
       default: ""
+    },
+    /**
+     * 网页线路的图片优先用页面里自带的「签名兜底地址」（data-fallback）。
+     * 背景：2026-12 实测 img.jcomic.net 的直链全部返回 S3 NoSuchKey（图床可能已迁移），
+     * 而 data-fallback 是带签名的 images.jcomic.net 地址——但签名**只有 60 秒有效期**。
+     * 默认关（跟原站网页行为一致）；图裂时打开它，趁刚进章节的几十秒内加载通常能成功。
+     */
+    webImgSigned: {
+      title: "网页线路图片用签名地址（60 秒有效）",
+      type: "switch",
+      default: false
     },
     /** 图床防盗链兼容：默认带 Referer（与 APP webview 一致） */
     imgReferer: {
@@ -429,6 +562,9 @@ class JmcomicSource extends ComicSource {
   /** 各线路本轮不可用的原因（诊断用，随测速 / 请求刷新） */
   _lineWhy = [];
 
+  /** 各线路最近一次失败类别（用于判定「永久失效」，见 _lineSkip） */
+  _lineCat = [];
+
   /** 最近的诊断日志（宿主没有 console 时也能靠报错文案回溯） */
   _diagLog = [];
 
@@ -443,6 +579,18 @@ class JmcomicSource extends ComicSource {
 
   /** 整轮全部线路失败的连续次数 */
   _failStreak = 0;
+
+  /** 是否已降级到网页线路（接口全挂后置 true） */
+  _routeWeb = false;
+
+  /** 网页线路降级记忆的到期时间戳（0 = 未降级） */
+  _routeUntil = 0;
+
+  /** 网页线路连续失败后的冷却截止时间戳（避免网页也挂时每次都先试一遍） */
+  _webDeadUntil = 0;
+
+  /** 网页线路最近一次失败原因（诊断用） */
+  _webWhy = "";
 
   /** 有效线路表缓存 + 构建指纹 */
   _linesCache = null;
@@ -703,8 +851,14 @@ class JmcomicSource extends ComicSource {
 
     // 斜杠清洗：折叠重复斜杠 + 去尾斜杠
     tail = this._s(tail).replace(/\/{2,}/g, "/");
-    // 粘的是具体页面（专辑 / 搜索 / 阅读 / 发布页 / 接口）→ 只保留站点根，避免拼出双路径
-    if (/^\/(index|album|search|chapter|photo|setting|stray|promo|static)/i.test(tail)) tail = "";
+    // 粘的是具体页面（专辑 / 搜索 / 阅读 / 文件页 / 发布页 / 接口 / 网页站路径）→ 只保留站点根
+    if (
+      /^\/(index|album|search|chapter|photo|setting|stray|promo|static|cat|eps|page|author)/i.test(
+        tail
+      )
+    ) {
+      tail = "";
+    }
     while (tail.length > 0 && tail.charAt(tail.length - 1) === "/") {
       tail = tail.slice(0, -1);
     }
@@ -732,6 +886,16 @@ class JmcomicSource extends ComicSource {
     const body = this._s(res && res.body);
     if (!body) throw new Error("发布页返回空内容");
     return body;
+  }
+
+  /** 取 URL 的 host（诊断标签用；不做站群过滤） */
+  _hostName(url) {
+    let s = this._s(url).trim();
+    if (!s) return "";
+    s = s.replace(/^https?:\/\//i, "");
+    const cut = s.indexOf("/");
+    if (cut >= 0) s = s.slice(0, cut);
+    return s.toLowerCase();
   }
 
   /**
@@ -917,6 +1081,7 @@ class JmcomicSource extends ComicSource {
     this._lineBest = -1;
     this._lineMs = [];
     this._lineFails = [];
+    this._lineCat = [];
     this._probeUntil = 0;
     return uniq;
   }
@@ -1106,6 +1271,21 @@ class JmcomicSource extends ComicSource {
           };
         }
       }
+      // 另一类广告/停靠页：不嵌 base64，而是 meta refresh 或 window.location 跳到外站
+      if (
+        low.indexOf("http-equiv=\"refresh\"") >= 0 ||
+        low.indexOf("http-equiv='refresh'") >= 0 ||
+        low.indexOf("window.location.replace") >= 0 ||
+        low.indexOf("window.location.href") >= 0
+      ) {
+        const ext = this._adTarget(head);
+        return {
+          ok: false,
+          env: null,
+          kind: "ad",
+          why: ext ? "返回跳转页（会跳到 " + ext + "，非本站内容）" : "返回跳转页（会跳转到其它站点）"
+        };
+      }
       return { ok: false, env: null, kind: "html", why: "返回 HTML 网页（该入口没走 JSON 接口）" };
     }
 
@@ -1125,6 +1305,28 @@ class JmcomicSource extends ComicSource {
       return { ok: false, env: null, kind: "json_bad", why: "JSON 解析失败（响应可能被截断）" };
     }
     return { ok: true, env: env, kind: "json", why: "" };
+  }
+
+  /** 从跳转页里尽力抠出落地域名（仅用于诊断文案，抠不到返回 ""） */
+  _adTarget(head) {
+    const s = this._s(head);
+    if (!s) return "";
+    const pats = [
+      /url=([^"'\s>]+)/i,
+      /location(?:\.href|\.replace)?\s*[=(]\s*["']([^"']+)["']/i,
+      /https?:\/\/[a-z0-9.\-]+\.[a-z]{2,}/i
+    ];
+    for (let i = 0; i < pats.length; i++) {
+      const m = s.match(pats[i]);
+      if (!m) continue;
+      const raw = this._s(m[1] || m[0]);
+      const host = this._hostName(raw);
+      if (host && /(18comic|jmcomic|jcomic|18mh|cdnsha|cdntwice|cdnaspa|cdnntr)/.test(host) === false) {
+        return host;
+      }
+      if (host) return host;
+    }
+    return "";
   }
 
   /** 失败类别 → 短标签（汇总统计 / 日志用） */
@@ -1153,6 +1355,7 @@ class JmcomicSource extends ComicSource {
     if (c === "nodata") return "缺少 data 字段";
     if (c === "decrypt") return "解密失败";
     if (c === "budget") return "本轮未尝试";
+    if (c === "skip") return "已知失效（跳过）";
     return "未知";
   }
 
@@ -1186,10 +1389,11 @@ class JmcomicSource extends ComicSource {
     ) {
       return { cat: "tls", why: "TLS 握手失败（可能被代理/中间盒改写）：" + raw };
     }
-    if (
-      m.indexOf("getaddrinfo") >= 0 ||
+    if (m.indexOf("getaddrinfo") >= 0 ||
       m.indexOf("nodename") >= 0 ||
       m.indexOf("name or service not known") >= 0 ||
+      m.indexOf("failed host lookup") >= 0 ||
+      m.indexOf("host lookup") >= 0 ||
       m.indexOf("dns") >= 0 ||
       m.indexOf("域名解析") >= 0
     ) {
@@ -1198,8 +1402,15 @@ class JmcomicSource extends ComicSource {
     if (m.indexOf("refused") >= 0 || m.indexOf("econnrefused") >= 0) {
       return { cat: "refused", why: "连接被拒绝（端口/服务不可用）：" + raw };
     }
-    if (m.indexOf("reset") >= 0 || m.indexOf("broken pipe") >= 0 || m.indexOf("aborted") >= 0) {
-      return { cat: "reset", why: "连接被重置（疑似被中断）：" + raw };
+    if (
+      m.indexOf("reset") >= 0 ||
+      m.indexOf("broken pipe") >= 0 ||
+      m.indexOf("aborted") >= 0 ||
+      m.indexOf("connection closed") >= 0 ||
+      m.indexOf("socketexception") >= 0 ||
+      m.indexOf("socket closed") >= 0
+    ) {
+      return { cat: "reset", why: "连接被重置/中断：" + raw };
     }
     if (
       m.indexOf("timeout") >= 0 ||
@@ -1212,7 +1423,7 @@ class JmcomicSource extends ComicSource {
     if (m.indexOf("tunnel") >= 0 || m.indexOf("proxy") >= 0 || m.indexOf("502") >= 0) {
       return { cat: "proxy", why: "代理/隧道失败：" + raw };
     }
-    if (m.indexOf("unreachable") >= 0 || m.indexOf("no route") >= 0) {
+    if (m.indexOf("unreachable") >= 0 || m.indexOf("no route") >= 0 || m.indexOf("enetunreach") >= 0) {
       return { cat: "net", why: "网络不可达：" + raw };
     }
     return { cat: "net", why: "网络异常：" + raw };
@@ -1233,7 +1444,8 @@ class JmcomicSource extends ComicSource {
   /** HTTP 状态 → 可读原因（404 特意点明「路径不存在」） */
   _httpWhy(status, cat) {
     const s = this._num(status, 0);
-    if (cat === "http404") return "HTTP 404（接口路径不存在：该域只提供网页，或接口路径已变更）";
+    if (cat === "http404")
+      return "HTTP 404（该域没有这个接口路径：多数情况是它只提供网页路径如 /cat、/eps，或接口路径已变更）";
     if (cat === "http410") return "HTTP 410（接口已下线）";
     if (cat === "http429") return "HTTP 429（请求被限流，稍后重试）";
     if (cat === "http5xx") return "HTTP " + s + "（服务端错误）";
@@ -1293,6 +1505,7 @@ class JmcomicSource extends ComicSource {
     const time = Math.floor(start / 1000);
     const probePath = this._pathPrefix() + JM_PROBE_PATH;
     this._lineWhy[idx] = "";
+    this._lineCat[idx] = "";
 
     let res = null;
     try {
@@ -1304,6 +1517,7 @@ class JmcomicSource extends ComicSource {
     } catch (e) {
       const info = this._netCat(this._s(e && e.message));
       this._lineWhy[idx] = info.why;
+      this._lineCat[idx] = info.cat;
       this._diag(line, "GET", probePath, 0, "", info.why);
       return { idx: idx, weight: -1 };
     }
@@ -1354,9 +1568,13 @@ class JmcomicSource extends ComicSource {
     }
 
     const weight = this._probeWeight(status, kind, ms);
-    if (kind === "json") return { idx: idx, weight: weight };
+    if (kind === "json") {
+      this._lineCat[idx] = "";
+      return { idx: idx, weight: weight };
+    }
 
     this._lineWhy[idx] = why;
+    this._lineCat[idx] = kind;
     // 只有 200 才把响应体摘要带进日志（404/5xx 的报错页没有诊断价值）
     this._diag(line, "GET", probePath, status, status === 200 ? text : "", why);
     return { idx: idx, weight: weight };
@@ -1579,8 +1797,10 @@ class JmcomicSource extends ComicSource {
    *      若它正是当前最优线路，则同时作废测速缓存 → 下一次请求重新全量测速。
    *  · hard = false（可容忍的偶发错误）：连挂 2 次才作废缓存。
    */
-  _noteLineFail(idx, hard) {
+  _noteLineFail(idx, hard, cat) {
     if (idx < 0) return;
+    const c = this._s(cat);
+    if (c) this._lineCat[idx] = c;
     const n = this._num(this._lineFails[idx], 0) + 1;
     this._lineFails[idx] = n;
 
@@ -1597,6 +1817,21 @@ class JmcomicSource extends ComicSource {
       this._lineBest = -1;
       this._probeUntil = 0;
     }
+  }
+
+  /**
+   * 「永久性失效」的线路在本轮直接跳过，不再逐条重试。
+   * 判据（实测得来的三类主因）：
+   *   park      域名已停放/待售      —— 永远不会有接口
+   *   ad        广告跳转页          —— 永远不会有接口
+   *   http404   接口路径不存在      —— 重试也不会变好
+   *   http410   接口已下线
+   * 其余（超时 / TLS / 5xx / 解密）都可能是一时状态，保留重试机会。
+   */
+  _lineSkip(idx) {
+    const c = this._s(this._lineCat[idx]);
+    if (!c) return false;
+    return c === "park" || c === "ad" || c === "http404" || c === "http410";
   }
 
   /** 记忆最优线路（进程内存 + 宿主 KV；都不支持时静默降级） */
@@ -1751,7 +1986,7 @@ class JmcomicSource extends ComicSource {
    * 这样「证书无效 / 404 / 200-HTML / 超时 / 解密失败」在同一行里就能数清楚，
    * 不会全部笼统落成「接口异常」。
    */
-  _failMsg(path, fails) {
+  _failMsg(path, fails, attempted, skippedCount) {
     const list = fails && typeof fails.length === "number" ? fails : [];
     const shown = list.length > 6 ? 6 : list.length;
     const rows = [];
@@ -1792,7 +2027,16 @@ class JmcomicSource extends ComicSource {
       }
     }
 
-    let msg = "禁漫天堂：所有线路均不可用（" + this._s(path) + "，已尝试 " + list.length + " 条）";
+    const att = typeof attempted === "number" ? attempted : list.length;
+    const skp = typeof skippedCount === "number" ? skippedCount : 0;
+    let msg =
+      "禁漫天堂：所有线路均不可用（" +
+      this._s(path) +
+      "，实际尝试 " +
+      att +
+      " 条" +
+      (skp ? "，跳过 " + skp + " 条已知失效线路" : "") +
+      "）";
     if (stats.length) msg += "。归因：" + stats.join(" / ");
     if (rows.length) msg += "。明细：" + rows.join("；") + (list.length > shown ? "；另 " + (list.length - shown) + " 条略" : "");
     msg += "。";
@@ -1804,10 +2048,14 @@ class JmcomicSource extends ComicSource {
     msg += "下次请求会自动重新全量测速选线。";
 
     // 处置建议按「占比最大的那一类」给，避免全是超时的时候还在提示「换镜像」
-    if (topCat === "park" || topCat === "ad" || topCat === "http404") {
+    const noApi = topCat === "park" || topCat === "ad" || topCat === "http404" || topCat === "html";
+    if (noApi) {
       msg +=
-        "主因是该域没有 APP 接口（停放页/广告页/404）：内置候选已失效，" +
+        "主因是该域没有 APP 接口（停放页/广告跳转/404/只回网页）：内置候选已失效，" +
         "请从发布页更新候选域名，或在设置里把自定义入口指向真正提供 JSON 接口的镜像/反代。";
+      if (this._webMode() === "off") {
+        msg += "提示：当前「线路类型」设成了「只用接口」，改成「自动」或「只用网页线路」即可改用 HTML 网页线路。";
+      }
     } else if (topCat === "cert" || topCat === "tls" || topCat === "proxy") {
       msg +=
         "主因是 TLS/证书/代理层：多见于本机代理或中间盒改写 https，" +
@@ -1856,16 +2104,34 @@ class JmcomicSource extends ComicSource {
     const req = this._pathPrefix() + p;
     // 本轮各线路的失败原因（最后汇总），不再只留「最后一条」的模糊错误
     const fails = [];
+    const skipped = [];
     const startedAt = new Date().getTime();
-    let tried = 0;
+    let attempted = 0;
 
     for (let n = 0; n < order.length; n++) {
       // 整轮预算：条目多、又都卡在 TLS 上时，宁可提前收手也不要让用户干等
       if (n > 0 && new Date().getTime() - startedAt > JM_API_BUDGET) break;
-      tried = n + 1;
 
       const idx = order[n];
       const line = lines[idx];
+
+      // 已知永久失效（停放页 / 广告跳转页 / 404）的线路直接跳过，不再逐条重试：
+      // 这正是「每条请求都被失效域名拖住」的直接原因，跳过不损失任何机会。
+      if (this._lineSkip(idx)) {
+        const cat = this._s(this._lineCat[idx]);
+        const name = this._s(line.name) || this._s(line.host);
+        skipped.push(name + "（" + this._catName(cat) + "）");
+        // 仍然带上级别进明细：否则汇总统计里会看不到「停放页 / 广告页 / 404」的占比，
+        // 用户会以为所有线路都只是网络问题。
+        fails.push({
+          line: line,
+          cat: cat,
+          why: "已知永久失效，本轮跳过（" + (this._s(this._lineWhy[idx]) || this._catName(cat)) + "）"
+        });
+        continue;
+      }
+      attempted++;
+
       // 时间戳必须与解密 key 完全一致，因此「每次线路尝试」取一次
       const time = Math.floor(new Date().getTime() / 1000);
       // 放在 try 之外：Convert 缺失属于环境问题，应直接抛出而不是当成线路故障
@@ -1882,7 +2148,7 @@ class JmcomicSource extends ComicSource {
         const info = this._netCat(this._s(e && e.message));
         fails.push({ line: line, cat: info.cat, why: info.why });
         this._diag(line, "GET", req, 0, "", info.why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, info.cat);
         continue;
       }
 
@@ -1891,7 +2157,7 @@ class JmcomicSource extends ComicSource {
         const cat = status ? this._httpCat(status) : "net";
         const why = status ? this._httpWhy(status, cat) : "无 HTTP 状态（连接被拦截/未返回）";
         fails.push({ line: line, cat: cat, why: why });
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, cat);
         continue;
       }
 
@@ -1906,7 +2172,7 @@ class JmcomicSource extends ComicSource {
           const why = "HTTP " + status + " 且" + seen.why + "（疑似风控拦截）";
           fails.push({ line: line, cat: seen.kind, why: why });
           this._diag(line, "GET", req, status, text, why);
-          this._noteLineFail(idx, true);
+          this._noteLineFail(idx, true, seen.kind);
           continue;
         }
         const env = seen.env;
@@ -1938,7 +2204,7 @@ class JmcomicSource extends ComicSource {
         }
         fails.push({ line: line, cat: cat, why: why });
         this._diag(line, "GET", req, status, text, why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, cat);
         continue;
       }
 
@@ -1947,7 +2213,7 @@ class JmcomicSource extends ComicSource {
         const why = seen.why;
         fails.push({ line: line, cat: seen.kind, why: why });
         this._diag(line, "GET", req, status, text, why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, seen.kind);
         continue;
       }
 
@@ -1963,7 +2229,7 @@ class JmcomicSource extends ComicSource {
         const why = "响应缺少 data 字段（接口口径不符）";
         fails.push({ line: line, cat: "nodata", why: why });
         this._diag(line, "GET", req, status, text, why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, "nodata");
         continue;
       }
 
@@ -1974,13 +2240,13 @@ class JmcomicSource extends ComicSource {
         const why = "密文解密失败（" + (this._s(e && e.message) || "未知") + "）";
         fails.push({ line: line, cat: "decrypt", why: why });
         this._diag(line, "GET", req, status, "", why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, "decrypt");
         continue;
       }
       if (data === null || data === undefined) {
         const why = "解密结果为空";
         fails.push({ line: line, cat: "decrypt", why: why });
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, "decrypt");
         continue;
       }
 
@@ -1988,6 +2254,7 @@ class JmcomicSource extends ComicSource {
       this._lineFails[idx] = 0;
       this._failStreak = 0;
       this._lineWhy[idx] = "";
+      this._lineCat[idx] = "";
       // 实测能跑通的线路就是当前最优：晋升为首选并记忆，避免每次都先撞一次墙
       if (idx !== this._lineBest) {
         this._lineBest = idx;
@@ -1996,24 +2263,36 @@ class JmcomicSource extends ComicSource {
       return data;
     }
 
-    if (tried < order.length) {
+    if (skipped.length) {
       fails.push({
-        line: { name: "其余 " + (order.length - tried) + " 条" },
+        line: { name: "跳过 " + skipped.length + " 条" },
+        cat: "skip",
+        why: "上次已判定永久失效，本轮未重试：" + skipped.join(" / ")
+      });
+    }
+
+    if (attempted + skipped.length < order.length) {
+      fails.push({
+        line: { name: "其余 " + (order.length - attempted - skipped.length) + " 条" },
         cat: "budget",
         why: "本轮耗时预算用尽，未再尝试"
       });
     }
 
-    // 整轮全挂：清空所有线路标记（含失效的权重缓存），下一次请求强制重新全量测速，
+    // 整轮全挂：清空线路权重与测速缓存，下一次请求强制重新全量测速，
     // 不会死锁在「上一次的好线路」上反复撞墙。
+    // 注意：_lineCat 保留 —— 停放页 / 广告页 / 404 是域名的客观状态，
+    // 保留它才能在下一轮继续快速跳过，不必再逐条撞墙（测速本身有 60s 冷却）。
     this._failStreak = this._num(this._failStreak, 0) + 1;
     this._probeUntil = 0;
     this._lineMs = [];
     this._lineFails = [];
     this._lineBest = -1;
 
-    // 自愈：内置候选全灭时，从发布页补一轮候选域名再重跑（每次请求最多一次、60 秒冷却）
-    if (!retried && this._setting("refreshDomains", true)) {
+    // 自愈：内置候选全灭时，从发布页补一轮候选域名再重跑（每次请求最多一次、60 秒冷却）。
+    // 只在「不降级网页」时做：auto/web 模式下上层会先改走网页线路，
+    // 这里再去抓发布页只会白花两次请求；网页也挂时用户可点「立即测速」重抓。
+    if (!retried && this._webMode() === "off" && this._setting("refreshDomains", true)) {
       const cost = new Date().getTime() - startedAt;
       if (cost < 5000 && new Date().getTime() >= this._discUntil) {
         const before = this._backupHosts().length;
@@ -2026,7 +2305,11 @@ class JmcomicSource extends ComicSource {
       }
     }
 
-    throw new Error(this._failMsg(req, fails));
+    // jmNoRoute 标记「整轮线路全挂」：上层 _route 只对这一类降级到网页线路，
+    // 业务错误（作品不存在 / 需要登录等）不会被误当成线路故障去换通路。
+    const err = new Error(this._failMsg(req, fails, attempted, skipped.length));
+    err.jmNoRoute = true;
+    throw err;
   }
 
   /** 取对象型响应 */
@@ -2069,7 +2352,7 @@ class JmcomicSource extends ComicSource {
         const info = this._netCat(this._s(e && e.message));
         fails.push({ line: line, cat: info.cat, why: info.why });
         this._diag(line, "POST", req, 0, "", info.why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, info.cat);
         continue;
       }
 
@@ -2078,7 +2361,7 @@ class JmcomicSource extends ComicSource {
         const cat = status ? this._httpCat(status) : "net";
         const why = status ? this._httpWhy(status, cat) : "无 HTTP 状态（连接被拦截/未返回）";
         fails.push({ line: line, cat: cat, why: why });
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, cat);
         continue;
       }
 
@@ -2094,7 +2377,7 @@ class JmcomicSource extends ComicSource {
         }
         fails.push({ line: line, cat: cat, why: why });
         this._diag(line, "POST", req, status, text, why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, cat);
         continue;
       }
 
@@ -2102,7 +2385,7 @@ class JmcomicSource extends ComicSource {
         const why = seen.why;
         fails.push({ line: line, cat: seen.kind, why: why });
         this._diag(line, "POST", req, status, text, why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, seen.kind);
         continue;
       }
 
@@ -2127,12 +2410,610 @@ class JmcomicSource extends ComicSource {
         const why = "密文解密失败（" + (this._s(e && e.message) || "未知") + "）";
         fails.push({ line: line, cat: "decrypt", why: why });
         this._diag(line, "POST", req, status, "", why);
-        this._noteLineFail(idx, true);
+        this._noteLineFail(idx, true, "decrypt");
         continue;
       }
     }
 
     throw new Error("禁漫天堂：登录请求全部线路失败。" + this._failMsg(req, fails));
+  }
+
+  /* ================================================================
+   * 网页线路（jcomic.net）
+   * ----------------------------------------------------------------
+   * 为什么单独一条通路：
+   *  上面的 APP JSON 接口要求「域名还提供 /setting」，而 2026-12 实测那批域名
+   *  已变成待售页 / 广告跳转 / 404；jcomic.net 这类**第三方 HTML 站**则一直可用。
+   *  两者协议、id、分类口径完全不同，所以这里不复用 _api：
+   *  独立请求（无 token 头、无 AES）、独立解析（HtmlDocument）、独立 id 前缀。
+   *
+   * 选择策略（_route 统一决定）：
+   *  · webMode=web  → 只用网页；
+   *  · webMode=auto → 先用接口，接口全挂（err.jmNoRoute）才降级网页，并记忆 10 分钟；
+   *  · webMode=off  → 不降级。
+   * ================================================================ */
+
+  /** 网页线路入口：自定义优先，留空用内置 jcomic.net */
+  _webBase() {
+    const custom = this._normBase(this._setting("webBase", ""));
+    if (custom) return custom;
+    return JM_WEB_LINES[0].host;
+  }
+
+  /** 线路类型：auto / web / off（非法值按 auto） */
+  _webMode() {
+    const v = this._s(this._setting("webMode", "auto")).trim();
+    if (v === "web" || v === "off") return v;
+    return "auto";
+  }
+
+  /** 网页线路当前是否「该先用它」 */
+  _webFirst() {
+    if (this._webMode() === "off") return false;
+    if (this._webMode() === "web") return true;
+    if (!this._routeWeb) return false;
+    return new Date().getTime() < this._routeUntil;
+  }
+
+  /** 记录 / 取消「已降级到网页」 */
+  _markWeb(on) {
+    if (on) {
+      this._routeWeb = true;
+      this._routeUntil = new Date().getTime() + JM_WEB_KEEP;
+      return;
+    }
+    this._routeWeb = false;
+    this._routeUntil = 0;
+  }
+
+  /** 作品 id 是否来自网页线路 */
+  _isWebId(id) {
+    return this._s(id).indexOf(JM_WEB_PREFIX) === 0;
+  }
+
+  /** `w_<标题>` → 标题；非网页 id 返回 "" */
+  _webTitleId(id) {
+    const s = this._s(id).trim();
+    if (s.indexOf(JM_WEB_PREFIX) !== 0) return "";
+    return this._clean(s.slice(JM_WEB_PREFIX.length));
+  }
+
+  /** 网页线路请求头：声明 HTML 预期 + 同站 Referer（防盗链必需） */
+  _webHeaders() {
+    return {
+      "user-agent": JM_WEB_UA,
+      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8",
+      referer: this._webBase() + "/"
+    };
+  }
+
+  /** 网页图片请求头：Referer 必须是该站，否则 img.jcomic.net 直接 403 */
+  _webImageHeaders() {
+    return {
+      "user-agent": JM_WEB_UA,
+      accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+      "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8",
+      referer: this._webBase() + "/"
+    };
+  }
+
+  /** 构造网页线路错误（down=true 表示整条线路不可用，不只是这一页的问题） */
+  _webErr(msg, down) {
+    const err = new Error("禁漫天堂（网页线路）：" + (this._s(msg) || "未知错误"));
+    if (down) err.jmWebDown = true;
+    return err;
+  }
+
+  /** 网页线路整体失败：进冷却，避免网页也挂时每个请求都先试一遍 */
+  _noteWebFail(why) {
+    this._webWhy = this._s(why);
+    this._webDeadUntil = new Date().getTime() + JM_WEB_RETRY;
+    if (this._webMode() !== "web") this._markWeb(false);
+  }
+
+  /**
+   * 网页请求：返回 HTML 文本。
+   * 与接口线路相同的「先判形态再看内容」口径：
+   *   网络异常 → 归因（证书/TLS/DNS/超时/代理）
+   *   非 2xx   → HTTP 归因（404 说明作品已下架或路径变了）
+   *   2xx 但是拦截页 / 待售页 / 广告跳转页 → 明确归类，不拿去解析
+   */
+  async _webFetch(path, label) {
+    const base = this._webBase();
+    const url = base + path;
+    const tag = "网页·" + this._hostName(base);
+
+    let res = null;
+    try {
+      res = await this._raceTimeout(Network.get(url, this._webHeaders()), JM_WEB_TIMEOUT, label || "网页");
+    } catch (e) {
+      const info = this._netCat(this._s(e && e.message));
+      this._log("[" + tag + "] GET " + path + " → " + info.why);
+      this._noteWebFail(info.why);
+      throw this._webErr(info.why, true);
+    }
+
+    const status = res && typeof res.status === "number" ? res.status : 0;
+    if (status < 200 || status >= 300) {
+      const cat = status ? this._httpCat(status) : "net";
+      const why = status ? this._httpWhy(status, cat) : "无 HTTP 状态（连接被拦截/未返回）";
+      this._log("[" + tag + "] GET " + path + " → " + why);
+      // 404 只是「这一页没有」，不代表整条网页线路失效；5xx / 429 / 无状态才算线路故障
+      const down = !status || status >= 500 || status === 429;
+      if (down) this._noteWebFail(why);
+      throw this._webErr(why, down);
+    }
+
+    const body = this._s(res && res.body);
+    const seen = this._readEnv(body);
+    if (!body) {
+      this._noteWebFail("空响应");
+      throw this._webErr("返回空内容（HTTP " + status + "）", true);
+    }
+    // 网页线路**期望**就是 HTML，所以 kind=html 是正常情况；
+    // 只有拦截页 / 待售页 / 广告跳转页 / 空响应才判为线路故障。
+    if (seen.kind === "wall" || seen.kind === "park" || seen.kind === "ad") {
+      this._log("[" + tag + "] GET " + path + " → HTTP " + status + " · " + seen.why + " · 摘要「" + this._brief(body) + "」");
+      this._noteWebFail(seen.why);
+      throw this._webErr(seen.why, true);
+    }
+    if (seen.kind === "text" || seen.kind === "json" || seen.kind === "json_bad") {
+      // 网页线路拿到 JSON / 纯文本：多半被反代改写了，不是该站的页面
+      const why = "返回的不是网页（" + this._catName(seen.kind) + "），入口可能指向了接口域或反代";
+      this._log("[" + tag + "] GET " + path + " → HTTP " + status + " · " + why + " · 摘要「" + this._brief(body) + "」");
+      this._noteWebFail(why);
+      throw this._webErr(why, true);
+    }
+
+    this._webWhy = "";
+    this._webDeadUntil = 0;
+    this._lastHost = base;
+    return body;
+  }
+
+  /** 打开 HTML 并解析：**必然** try / finally { doc.dispose(); } */
+  async _webParse(path, label, parse) {
+    const body = await this._webFetch(path, label);
+
+    let doc = null;
+    try {
+      doc = new HtmlDocument(body);
+    } catch (e) {
+      throw new Error(
+        "禁漫天堂（网页线路）：HTML 解析失败（" +
+          (this._s(e && e.message) || "HtmlDocument 初始化异常") +
+          "）"
+      );
+    }
+    try {
+      return parse(doc);
+    } finally {
+      try {
+        doc.dispose();
+      } catch (e) {
+        /* 释放失败不掩盖真实错误 */
+      }
+    }
+  }
+
+  /** 安全 querySelector：任何异常都返回 null */
+  _one(root, sel) {
+    if (!root) return null;
+    try {
+      return root.querySelector(sel);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 安全 querySelectorAll → 数组（兼容桥接 List 与原生数组） */
+  _nodes(root, sel) {
+    if (!root) return [];
+    let list = null;
+    try {
+      list = root.querySelectorAll(sel);
+    } catch (e) {
+      return [];
+    }
+    if (!list) return [];
+    if (typeof list.length === "number") return list;
+    try {
+      return Array.from(list);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** 取节点内所有 a 的 href（自己判前缀，不依赖属性选择器的实现差异） */
+  _hrefs(root, prefix) {
+    const out = [];
+    const as = this._nodes(root, "a");
+    for (let i = 0; i < as.length; i++) {
+      const h = this._attr(as[i], "href");
+      if (!h) continue;
+      if (prefix && h.indexOf(prefix) !== 0) continue;
+      out.push({ href: h, el: as[i] });
+    }
+    return out;
+  }
+
+  /** href → 路径段（去 query / 解码 / 过滤空段） */
+  _webSegs(href) {
+    let s = this._s(href).split("#")[0].split("?")[0];
+    const parts = s.split("/");
+    const out = [];
+    for (let i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      out.push(this._webDecode(parts[i]));
+    }
+    return out;
+  }
+
+  /** 安全 decodeURIComponent（坏转义时原样返回） */
+  _webDecode(s) {
+    const v = this._s(s);
+    if (!v) return "";
+    try {
+      return decodeURIComponent(v);
+    } catch (e) {
+      return v;
+    }
+  }
+
+  /** 路径段编码（标题里有 | 、全角符号、假名，统一编码交给服务端解码） */
+  _webSeg(s) {
+    const v = this._s(s);
+    if (!v) return "";
+    try {
+      return encodeURIComponent(v);
+    } catch (e) {
+      return v;
+    }
+  }
+
+  /** `/eps/xxx` 或 `/page/xxx` → 作品标题 */
+  _webIdOf(href) {
+    const parts = this._webSegs(href);
+    if (parts.length < 2) return "";
+    if (parts[0] !== "eps" && parts[0] !== "page") return "";
+    return this._clean(parts[1]);
+  }
+
+  /** 标题去掉结尾的「 (35)」总页数标记 */
+  _webTitleOf(raw) {
+    let s = this._clean(raw);
+    if (!s) return "";
+    const m = s.match(/\s*\((\d+)\)\s*$/);
+    if (m && typeof m.index === "number") s = s.slice(0, m.index);
+    return this._clean(s);
+  }
+
+  /** 卡片 / 详情标题里的「 (35)」→ 总页数 */
+  _webTotalOf(raw) {
+    const s = this._clean(raw);
+    if (!s) return 0;
+    const m = s.match(/\((\d+)\)\s*$/);
+    return m ? this._num(m[1], 1) : 1;
+  }
+
+  /** 是否为分类哈希（站点把无分类的作品显示成 24 位十六进制串） */
+  _webIsHash(s) {
+    const v = this._s(s).trim();
+    if (v.length < 16) return false;
+    return /^[0-9a-f]+$/i.test(v);
+  }
+
+  /** 从容器里取作者名列表 */
+  _webAuthors(root) {
+    const out = [];
+    const links = this._hrefs(root, "/author/");
+    for (let i = 0; i < links.length; i++) {
+      let t = this._text(links[i].el);
+      if (!t) t = this._text(this._one(links[i].el, "button"));
+      if (!t || out.indexOf(t) >= 0) continue;
+      out.push(t);
+    }
+    return out;
+  }
+
+  /** 从容器里取分类标签（过滤掉分类哈希） */
+  _webTags(root) {
+    const out = [];
+    const links = this._hrefs(root, "/cat/");
+    for (let i = 0; i < links.length; i++) {
+      let t = this._text(links[i].el);
+      if (!t) t = this._text(this._one(links[i].el, "button"));
+      if (!t || this._webIsHash(t) || out.indexOf(t) >= 0) continue;
+      out.push(t);
+    }
+    return out;
+  }
+
+  /** 从容器里取日期（"最後更新: 2026-12-09 13:06" → "2026-12-09"） */
+  _webDate(root) {
+    const el = this._one(root, "p.comic-date");
+    const t = this._text(el);
+    const m = t.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+    if (!m) return "";
+    const mm = this._num(m[2], 0);
+    const dd = this._num(m[3], 0);
+    return m[1] + "-" + (mm < 10 ? "0" + mm : String(mm)) + "-" + (dd < 10 ? "0" + dd : String(dd));
+  }
+
+  /** 解析一张列表卡片 → Comic（任何异常都返回 null，不拖垮整页） */
+  _webCard(card) {
+    const link = this._one(card, "a");
+    const href = this._attr(link, "href");
+    const title = this._webIdOf(href);
+    if (!title) return null;
+
+    const titleEl = this._one(card, "p.comic-title");
+    const shown = this._webTitleOf(this._text(titleEl)) || title;
+
+    const img = this._one(card, "img.comic-thumb") || this._one(card, "img");
+    const cover = this._attr(img, "src") || this._attr(img, "data-src");
+
+    return new Comic({
+      id: JM_WEB_PREFIX + title,
+      title: shown,
+      subTitle: this._webAuthors(card).join(" / "),
+      cover: cover,
+      tags: this._webTags(card),
+      description: this._webDate(card)
+    });
+  }
+
+  /** 解析列表页 → 作品数组 + 最大页 */
+  _webListFrom(doc) {
+    const cards = this._nodes(doc, JM_WEB_CARD_SEL);
+    const comics = this._collect(cards, (c) => this._webCard(c));
+
+    let maxPage = 1;
+    const pag = this._one(doc, "ul.pagination");
+    if (pag) {
+      const as = this._nodes(pag, "a");
+      for (let i = 0; i < as.length; i++) {
+        const n = this._num(this._text(as[i]), 0);
+        if (n > maxPage) maxPage = n;
+      }
+    }
+    return { comics: comics, maxPage: maxPage };
+  }
+
+  /** 接口分类码 → 网页站分类名（映射不到就退回「最近更新」） */
+  _webCatName(code) {
+    const c = this._s(code).trim();
+    const mapped = JM_WEB_CATS[c];
+    if (this._s(mapped)) return this._s(mapped);
+    // 直接给的就是网页站分类名（中文）时原样使用
+    if (c && c.indexOf("最近更新") === 0) return JM_WEB_HOME_CAT;
+    return JM_WEB_HOME_CAT;
+  }
+
+  /** 网页列表：/cat/<分类>[/<page>] */
+  async _webList(cat, page) {
+    const cn = this._webCatName(cat);
+    const p = Math.max(1, this._num(page, 1));
+    const path = "/cat/" + this._webSeg(cn) + (p > 1 ? "/" + p : "");
+    return await this._webParse(path, "分类列表", (doc) => this._webListFrom(doc));
+  }
+
+  /** 网页搜索：/search/<关键词>[/<page>] */
+  async _webSearch(keyword, page) {
+    const kw = this._s(keyword).trim();
+    if (!kw) return { comics: [], maxPage: 1 };
+    const p = Math.max(1, this._num(page, 1));
+    const path = "/search/" + this._webSeg(kw) + (p > 1 ? "/" + p : "");
+    return await this._webParse(path, "搜索结果", (doc) => this._webListFrom(doc));
+  }
+
+  /** 网页详情：/eps/<标题>，章节来自 /page/<标题>/<话号> */
+  async _webInfo(id) {
+    const title = this._webTitleId(id);
+    if (!title) throw new Error("禁漫天堂（网页线路）：作品 ID 非法：" + this._s(id));
+
+    const path = "/eps/" + this._webSeg(title);
+    return await this._webParse(path, "作品详情", (doc) => {
+      // 信息块：第一个含 p.comic-title 的 row
+      let block = null;
+      const rows = this._nodes(doc, "div.row.col-md-6.col-xs-12");
+      for (let i = 0; i < rows.length; i++) {
+        if (this._one(rows[i], "p.comic-title")) {
+          block = rows[i];
+          break;
+        }
+      }
+      if (!block) block = doc;
+
+      const titleEl = this._one(block, "p.comic-title");
+      const rawTitle = this._text(titleEl);
+      const shown = this._webTitleOf(rawTitle) || title;
+      const totalPages = this._webTotalOf(rawTitle);
+
+      const img = this._one(block, "img.comic-thumb") || this._one(block, "img");
+      const cover = this._attr(img, "src") || this._attr(img, "data-src");
+
+      const authors = this._webAuthors(block);
+      const tags = this._webTags(block);
+      const date = this._webDate(block);
+
+      // ---- 章节：全文档里 /page/<当前标题>/<话号>
+      const items = [];
+      const links = this._hrefs(doc, "/page/");
+      for (let i = 0; i < links.length; i++) {
+        const parts = this._webSegs(links[i].href);
+        if (parts.length < 3) continue;
+        if (parts[1] !== title) continue;
+        const ep = this._clean(parts[2]);
+        if (!ep) continue;
+        let name = this._text(links[i].el);
+        if (!name) name = this._text(this._one(links[i].el, "button"));
+        if (!name) name = "第" + ep + "話";
+        if (items.length && items[items.length - 1].id === ep) continue;
+        items.push({ id: ep, name: name });
+      }
+
+      // 章节 key 加 w_ 前缀：既表明来源，也避免纯数字 key 被按数值重排
+      const chapters = {};
+      if (!items.length) {
+        chapters[JM_WEB_PREFIX + "1"] = "第1話";
+      } else {
+        for (let i = 0; i < items.length; i++) chapters[JM_WEB_PREFIX + items[i].id] = items[i].name;
+      }
+
+      const tagMap = {};
+      if (authors.length) tagMap["作者"] = authors;
+      if (tags.length) tagMap["分类"] = tags;
+
+      return new ComicDetails({
+        title: shown,
+        subTitle: authors.join(" / "),
+        cover: cover,
+        tags: tagMap,
+        chapters: chapters,
+        description: "",
+        updateTime: date,
+        maxPage: totalPages > 1 ? totalPages : 1,
+        recommend: [],
+        url: this._webBase() + path
+      });
+    });
+  }
+
+  /**
+   * 网页阅读页图片：
+   *   前 3 张直接给 src，其余是懒加载的 data-src；
+   *   少数图带 data-locked（"JCOMIC_TRAPS_" + 反转的 base64），需要还原。
+   */
+  _webImages(doc) {
+    let nodes = this._nodes(doc, "img.comic-thumb");
+    if (!nodes.length) nodes = this._nodes(doc, "img.jcomic-img");
+
+    const preferSigned = !!this._setting("webImgSigned", false);
+    const images = [];
+    for (let i = 0; i < nodes.length; i++) {
+      let url = this._attr(nodes[i], "data-src");
+      if (!url) url = this._attr(nodes[i], "src");
+      const locked = this._attr(nodes[i], "data-locked");
+      if (!url && locked) url = this._webUnlock(locked);
+
+      // 页面自带的签名地址（images.jcomic.net?...X-Amz-Signature=...，约 60 秒有效）
+      // 直链 404 时由设置开关改用它
+      const signed = this._attr(nodes[i], "data-fallback");
+      if (preferSigned && signed) url = signed;
+
+      url = this._s(url).trim();
+      if (!url) continue;
+      if (!/^https?:\/\//i.test(url)) {
+        // 极少数情况给相对路径：补成该站绝对地址
+        url = this._webBase() + (url.charAt(0) === "/" ? url : "/" + url);
+      }
+      if (images.indexOf(url) < 0) images.push(url);
+    }
+    return images;
+  }
+
+  /** 还原 data-locked：去前缀 → 字符串反转 → base64 解码 */
+  _webUnlock(locked) {
+    let s = this._s(locked).trim();
+    if (!s) return "";
+    const tag = "JCOMIC_TRAPS_";
+    if (s.indexOf(tag) === 0) s = s.slice(tag.length);
+    s = s.split("").reverse().join("");
+    let bin = "";
+    try {
+      if (typeof atob !== "function") return "";
+      bin = atob(s);
+    } catch (e) {
+      return "";
+    }
+    // base64 出来是字节串，UTF-8 需要再解一次
+    let enc = "";
+    for (let i = 0; i < bin.length; i++) {
+      let h = bin.charCodeAt(i).toString(16);
+      if (h.length < 2) h = "0" + h;
+      enc += "%" + h;
+    }
+    try {
+      return decodeURIComponent(enc);
+    } catch (e) {
+      return bin;
+    }
+  }
+
+  /** 网页章节：/page/<标题>/<话号> */
+  async _webEp(comicId, epId) {
+    const title = this._webTitleId(comicId);
+    let ep = this._s(epId).trim();
+    if (ep.indexOf(JM_WEB_PREFIX) === 0) ep = ep.slice(JM_WEB_PREFIX.length);
+    ep = this._clean(ep);
+    if (!title || !ep) return { images: [] };
+
+    const path = "/page/" + this._webSeg(title) + "/" + this._webSeg(ep);
+    const images = await this._webParse(path, "章节图片", (doc) => this._webImages(doc));
+    if (!images.length) {
+      throw new Error(
+        "禁漫天堂（网页线路）：该章节没有解析到图片（" + title + " / " + ep + "），页面结构可能已变更"
+      );
+    }
+    return { images: images };
+  }
+
+  /**
+   * 统一路由：接口 ←→ 网页。
+   * 只有接口「整轮全挂」（err.jmNoRoute）才降级，业务错误（作品不存在等）原样抛出。
+   */
+  async _route(apiFn, webFn) {
+    const mode = this._webMode();
+    const allowWeb = mode !== "off";
+    const now = new Date().getTime();
+
+    // 强制网页模式 + 网页刚失败过：直接给缓存的原因，不再每次白等 10 秒超时
+    if (mode === "web" && this._webDeadUntil > now) {
+      const left = Math.ceil((this._webDeadUntil - now) / 1000);
+      throw this._webErr(
+        "最近一次失败：" + (this._s(this._webWhy) || "未知") + "（约 " + left + " 秒后可重试）",
+        true
+      );
+    }
+
+    if (allowWeb && this._webFirst()) {
+      try {
+        const r = await webFn();
+        this._markWeb(true);
+        return r;
+      } catch (e) {
+        // 强制网页模式：失败就报错，不再偷偷回退
+        if (mode === "web") throw e;
+        this._markWeb(false);
+        if (e && e.jmWebDown) {
+          this._log("[网页线路] 不可用，转回接口线路：" + (this._s(e.message) || "未知"));
+        }
+      }
+    }
+
+    try {
+      const r = await apiFn();
+      if (this._routeWeb) this._markWeb(false);
+      return r;
+    } catch (e) {
+      if (!allowWeb || !(e && e.jmNoRoute)) throw e;
+      this._markWeb(true);
+      this._log(
+        "[接口线路] 全部不可用 → 改用网页线路（" + this._webBase() + "）：" + (this._s(e.message) || "")
+      );
+      try {
+        return await webFn();
+      } catch (we) {
+        // 两条通路都挂：把接口侧的可读归因保留下来，不要只剩网页线路的一句
+        const err = new Error(
+          (this._s(e.message) || "接口线路全挂") + "；网页线路同样失败：" + (this._s(we.message) || "未知")
+        );
+        err.jmNoRoute = true;
+        throw err;
+      }
+    }
   }
 
   /* ================================================================
@@ -2258,16 +3139,23 @@ class JmcomicSource extends ComicSource {
     const o = this._orderOf(order, "mr");
     const c = this._s(cat).trim() || "0";
     const p = Math.max(1, this._num(page, 1));
-    const data = await this._getObj(
-      "/categories/filter?o=" + encodeURIComponent(o) + "&c=" + encodeURIComponent(c) + "&page=" + p,
-      "分类列表"
-    );
 
-    const comics = this._collect(this._arr(this._field(data, "content")), (e) => this._comicFrom(e));
-    const total = this._num(this._field(data, "total"), 0);
-    let maxPage = total > 0 ? Math.ceil(total / JM_PAGE_SIZE) : 1;
-    if (maxPage < p) maxPage = p;
-    return { comics: comics, maxPage: maxPage };
+    return await this._route(
+      async () => {
+        const data = await this._getObj(
+          "/categories/filter?o=" + encodeURIComponent(o) + "&c=" + encodeURIComponent(c) + "&page=" + p,
+          "分类列表"
+        );
+
+        const comics = this._collect(this._arr(this._field(data, "content")), (e) => this._comicFrom(e));
+        const total = this._num(this._field(data, "total"), 0);
+        let maxPage = total > 0 ? Math.ceil(total / JM_PAGE_SIZE) : 1;
+        if (maxPage < p) maxPage = p;
+        return { comics: comics, maxPage: maxPage };
+      },
+      // 网页线路没有排序参数，只按 /cat/<分类> 分页（排序退化为站点默认顺序）
+      async () => await this._webList(c, p)
+    );
   }
 
   /* ================================================================
@@ -2276,22 +3164,22 @@ class JmcomicSource extends ComicSource {
 
   explore = [
     {
-      // 最近更新：/categories/filter?o=mr
+      // 最近更新：接口 o=mr · 网页 /cat/最近更新
       title: "禁漫天堂·最近更新",
       type: "multiPageComicList",
       load: async (page) => await this._filter("mr", "0", page)
     },
     {
-      // 总排行：/categories/filter?o=mv
-      title: "禁漫天堂·总排行",
+      // 同人：接口 c=doujin · 网页 /cat/同人
+      title: "禁漫天堂·同人",
       type: "multiPageComicList",
-      load: async (page) => await this._filter("mv", "0", page)
+      load: async (page) => await this._filter("mr", "doujin", page)
     },
     {
-      // 最多喜欢：/categories/filter?o=tf
-      title: "禁漫天堂·最多喜欢",
+      // 短篇：接口 c=short · 网页 /cat/短篇
+      title: "禁漫天堂·短篇",
       type: "multiPageComicList",
-      load: async (page) => await this._filter("tf", "0", page)
+      load: async (page) => await this._filter("mr", "short", page)
     }
   ];
 
@@ -2355,6 +3243,7 @@ class JmcomicSource extends ComicSource {
       options: ["mv-总排行", "mv_m-月排行", "mv_w-周排行", "mv_t-日排行"],
       load: async (option, page) => {
         const o = this._orderOf(option, "mv");
+        // 网页站没有排行分区：降级为「最近更新」（_filter 内部会按当前线路切换）
         return await this._filter(o, "0", page);
       }
     }
@@ -2386,20 +3275,26 @@ class JmcomicSource extends ComicSource {
 
       const o = this._orderOf(this._firstOption(options, "mr"), "mr");
       const p = Math.max(1, this._num(page, 1));
-      // 站点把空格当 "+" 处理，其它字符走 encodeURIComponent
-      let url =
-        "/search?search_query=" +
-        encodeURIComponent(kw).replace(/%20/g, "+") +
-        "&o=" +
-        encodeURIComponent(o);
-      if (p > 1) url += "&page=" + p;
 
-      const data = await this._getObj(url, "搜索结果");
-      const comics = this._collect(this._arr(this._field(data, "content")), (e) => this._comicFrom(e));
-      const total = this._num(this._field(data, "total"), 0);
-      let maxPage = total > 0 ? Math.ceil(total / JM_PAGE_SIZE) : 1;
-      if (maxPage < p) maxPage = p;
-      return { comics: comics, maxPage: maxPage };
+      return await this._route(
+        async () => {
+          // 站点把空格当 "+" 处理，其它字符走 encodeURIComponent
+          let url =
+            "/search?search_query=" +
+            encodeURIComponent(kw).replace(/%20/g, "+") +
+            "&o=" +
+            encodeURIComponent(o);
+          if (p > 1) url += "&page=" + p;
+
+          const data = await this._getObj(url, "搜索结果");
+          const comics = this._collect(this._arr(this._field(data, "content")), (e) => this._comicFrom(e));
+          const total = this._num(this._field(data, "total"), 0);
+          let maxPage = total > 0 ? Math.ceil(total / JM_PAGE_SIZE) : 1;
+          if (maxPage < p) maxPage = p;
+          return { comics: comics, maxPage: maxPage };
+        },
+        async () => await this._webSearch(kw, p)
+      );
     }
   };
 
@@ -2408,7 +3303,8 @@ class JmcomicSource extends ComicSource {
    * ================================================================ */
 
   comic = {
-    idMatch: "^(\\d+|jm\\d+)$",
+    // 数字 / jm 前缀 = 接口线路作品；w_ 前缀 = 网页线路作品（标题即 id）
+    idMatch: "^(w_.+|\\d+|jm\\d+)$",
 
     link: {
       domains: [
@@ -2420,13 +3316,27 @@ class JmcomicSource extends ComicSource {
         "www.cdnsha.org",
         "www.cdntwice.org",
         "www.cdnaspa.cc",
-        "www.cdnntr.cc"
+        "www.cdnntr.cc",
+        "jcomic.net"
       ],
 
-      /** /album/123 · /album?id=123 · 任意带 id= 的详情链接 → 作品 id（章节链接返回 null） */
+      /**
+       * 接口线路：/album/123 · /album?id=123 → "123"
+       * 网页线路：/eps/<作品名> · /page/<作品名>/<话号> → "w_<作品名>"
+       * 章节链接一律返回 null（由 loadEp 处理）
+       */
       linkToId: (url) => {
         const s = this._s(url);
         if (!s) return null;
+
+        // 网页线路
+        if (/jcomic\.net/i.test(s)) {
+          const m = s.match(/\/(?:eps|page)\/([^/?#]+)/i);
+          if (!m || !m[1]) return null;
+          const t = this._clean(this._webDecode(m[1]));
+          return t ? JM_WEB_PREFIX + t : null;
+        }
+
         if (/\/chapter[/?]/i.test(s) || /[?&]cid=\d+/i.test(s)) return null;
         const m =
           s.match(/\/album\/(\d+)/i) ||
@@ -2443,9 +3353,24 @@ class JmcomicSource extends ComicSource {
      * 章节：series 按 sort 升序 = 旧 → 新（站点本身不保证顺序，本源显式排序）
      */
     loadInfo: async (id) => {
-      let aid = this._s(id).trim();
+      const raw = this._s(id).trim();
+
+      // 网页线路的作品：id 是作品名（w_ 前缀），直接走 HTML 详情页
+      if (this._isWebId(raw)) return await this._webInfo(raw);
+
+      let aid = raw;
       if (aid.indexOf("jm") === 0) aid = aid.slice(2);
       if (!/^\d+$/.test(aid)) throw new Error("禁漫天堂：作品 ID 非法：" + this._s(id));
+
+      // 已经确定走网页线路时，数字 id 无法映射到网页站（那边用作品名做 id）。
+      // 与其再去撞 8 条已失效的接口域，不如直接说清楚怎么进来。
+      if (this._webFirst()) {
+        throw new Error(
+          "禁漫天堂：当前走网页线路（jcomic.net），数字作品 ID " +
+            aid +
+            " 无法定位到该站作品；请从「最近更新 / 搜索」列表重新打开该作品。"
+        );
+      }
 
       const data = await this._getObj("/album?id=" + aid, "作品详情");
       const title = this._clean(this._field(data, "name"));
@@ -2517,6 +3442,11 @@ class JmcomicSource extends ComicSource {
      * 返回 { images: ["00001.webp", ...] }，按数组顺序拼成图床直链。
      */
     loadEp: async (comicId, epId) => {
+      // 网页线路：/page/<作品名>/<话号>
+      if (this._isWebId(comicId) || this._isWebId(epId)) {
+        return await this._webEp(comicId, epId);
+      }
+
       let eid = this._s(epId).trim();
       if (eid.indexOf(JM_EP_PREFIX) === 0) eid = eid.slice(JM_EP_PREFIX.length);
       if (!/^\d+$/.test(eid)) return { images: [] };
@@ -2543,23 +3473,38 @@ class JmcomicSource extends ComicSource {
      * 返回 { url, headers, modifyImage? }，不需要还原时不带 modifyImage。
      */
     onImageLoad: (url, comicId, epId) => {
-      const out = { url: url, headers: this._imgHeaders() };
+      const u = this._s(url);
+
+      // 网页线路的图（jcomic 图床 / w_ 前缀 id）：只补该站 Referer，
+      // 且**不做切块还原** —— 那边给的是正常顺序的原图。
+      if (
+        this._isWebId(comicId) ||
+        this._isWebId(epId) ||
+        u.indexOf("jcomic.") >= 0
+      ) {
+        return { url: u, headers: this._webImageHeaders() };
+      }
+
+      const out = { url: u, headers: this._imgHeaders() };
       let eid = this._s(epId).trim();
       if (eid.indexOf(JM_EP_PREFIX) === 0) eid = eid.slice(JM_EP_PREFIX.length);
 
-      const num = this._scrambleNum(eid, this._pictureName(url));
+      const num = this._scrambleNum(eid, this._pictureName(u));
       // gif 为动图，切块还原会破坏动画，直接跳过
-      if (num > 1 && !/\.gif(\?|$)/i.test(this._s(url))) {
+      if (num > 1 && !/\.gif(\?|$)/i.test(u)) {
         out.modifyImage = this._modifyImageCode(num);
       }
       return out;
     },
 
-    /** 封面 / 缩略图：不参与打乱，只补请求头 */
-    onThumbnailLoad: (url) => ({
-      url: url,
-      headers: this._imgHeaders()
-    }),
+    /** 封面 / 缩略图：网页线路与接口线路的图床头不同，按域名切换 Referer */
+    onThumbnailLoad: (url) => {
+      const u = this._s(url);
+      if (u.indexOf("jcomic.") >= 0) {
+        return { url: u, headers: this._webImageHeaders() };
+      }
+      return { url: u, headers: this._imgHeaders() };
+    },
 
     /** 标签点击统一走站内搜索（同时给 text / keyword 两个键，适配不同版本取值） */
     onClickTag: (namespace, tag) => {
