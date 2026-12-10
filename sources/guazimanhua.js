@@ -18,6 +18,12 @@
  *     移动版只作兜底，避免重复抓取。
  *
  * 【标注「待实测」的位置】需要真机 / 有效账号才能确认，见各函数内注释。
+ *
+ * 【变更记录】
+ *  v1.1.1（本次）仅调整 explore：移除「首页精选」「分类精选」，其余栏目标题统一为
+ *         「瓜子漫画·<栏目名>」；新增「瓜子漫画·收藏榜」（/top.php?type=fav，实测
+ *         首条与默认人气榜不同）。解析 / 搜索 / 分类 / 详情 / 章节 / 图片 / 账号逻辑未改。
+ *  v1.1.0 基于线上 HTML 全量实测重写首版。
  * ==================================================================
  */
 
@@ -28,7 +34,7 @@ const GZ_UA =
 class GuazimanhuaSource extends ComicSource {
   name = "瓜子漫画";
   key = "guazimanhua";
-  version = "1.1.0";
+  version = "1.1.1";
   minAppVersion = "1.10.0";
   url = "https://cdn.jsdelivr.net/gh/ultra-ice/ManManHua@main/sources/guazimanhua.js";
 
@@ -317,6 +323,9 @@ class GuazimanhuaSource extends ComicSource {
   /**
    * 首页「今日热门」卡片 article.comic-card（#hot 区）
    * 实测结构：a.hot-art > img.cover + span.hot-rank；h3 > a；p 为 "热血 / 玄幻"
+   *
+   * 说明：v1.1.1 起「首页精选」栏目已移除，此解析器暂未被 explore 调用。
+   * 按「解析逻辑保持不变」的要求予以保留，供后续需要时直接复用，不影响运行。
    */
   _parseHotCard(el) {
     if (!el) return null;
@@ -346,6 +355,8 @@ class GuazimanhuaSource extends ComicSource {
   /**
    * 首页「本周热门」条目 article.pick-row（aside.today-panel 内）
    * 实测结构：a.pick-art > img.pick-cover + span.rank-badge；.pick-meta h3 a；.pick-meta p
+   *
+   * 说明：同 _parseHotCard，v1.1.1 起暂未被 explore 调用，保留备用。
    */
   _parsePickRow(el) {
     if (!el) return null;
@@ -459,6 +470,8 @@ class GuazimanhuaSource extends ComicSource {
   /**
    * 首页排行榜列表项（section.rank-card > ol > li）
    * 该区域只有文字没有封面，因此 cover 留空由宿主显示占位图。
+   *
+   * 说明：v1.1.1 起「首页精选」栏目移除，此解析器暂未被调用，保留备用。
    */
   _parseRankLi(el) {
     if (!el) return null;
@@ -488,7 +501,7 @@ class GuazimanhuaSource extends ComicSource {
   explore = [
     {
       // 最近更新：/update.php?page=N，实测每页 30 条、共 4 页滚动窗口
-      title: "最近更新",
+      title: "瓜子漫画·最近更新",
       type: "multiPageComicList",
       load: async (page) => {
         const p = Math.max(1, Number(page) || 1);
@@ -503,53 +516,8 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
     {
-      // 首页聚合：今日热门 / 本周热门 / 最近更新 / 人气榜 前 10
-      title: "首页精选",
-      type: "multiPartPage",
-      load: async () => {
-        const html = await this._get("/");
-        const doc = new HtmlDocument(html);
-        try {
-          const parts = [];
-
-          const hot = this._collect(doc.querySelectorAll("#hot article.comic-card"), (n) => this._parseHotCard(n));
-          if (hot.length) {
-            parts.push({ title: "今日热门", comics: hot, viewMore: "category:全部@sort=daily" });
-          }
-
-          const picks = this._collect(
-            doc.querySelectorAll("aside.today-panel article.pick-row"),
-            (n) => this._parsePickRow(n)
-          );
-          if (picks.length) {
-            parts.push({ title: "本周热门", comics: picks, viewMore: "category:全部@sort=hits" });
-          }
-
-          const updates = this._collect(
-            doc.querySelectorAll("#latest article.update-card"),
-            (n) => this._parseUpdate(n)
-          );
-          if (updates.length) {
-            parts.push({ title: "最近更新", comics: updates, viewMore: null });
-          }
-
-          const rankCard = doc.querySelector(".rank-grid .rank-card");
-          if (rankCard) {
-            const ranks = this._collect(rankCard.querySelectorAll("li"), (n) => this._parseRankLi(n));
-            if (ranks.length) {
-              parts.push({ title: "人气榜 TOP10", comics: ranks, viewMore: null });
-            }
-          }
-
-          return parts;
-        } finally {
-          doc.dispose();
-        }
-      }
-    },
-    {
       // 人气总榜：/top.php（实测无分页）
-      title: "人气榜",
+      title: "瓜子漫画·人气榜",
       type: "multiPageComicList",
       load: async () => {
         const html = await this._get("/top.php");
@@ -564,7 +532,7 @@ class GuazimanhuaSource extends ComicSource {
     },
     {
       // 新作榜：/top.php?type=new（实测内容与默认榜不同）
-      title: "新作榜",
+      title: "瓜子漫画·新作榜",
       type: "multiPageComicList",
       load: async () => {
         const html = await this._get("/top.php?type=new");
@@ -578,16 +546,15 @@ class GuazimanhuaSource extends ComicSource {
       }
     },
     {
-      // 分类精选：/category.php?sort=daily&page=N，每页 36 条
-      title: "分类精选",
+      // 收藏榜：/top.php?type=fav（实测内容与默认人气榜不同）
+      title: "瓜子漫画·收藏榜",
       type: "multiPageComicList",
-      load: async (page) => {
-        const p = Math.max(1, Number(page) || 1);
-        const html = await this._get("/category.php?sort=daily&page=" + p);
+      load: async () => {
+        const html = await this._get("/top.php?type=fav");
         const doc = new HtmlDocument(html);
         try {
-          const comics = this._collect(doc.querySelectorAll("section.grid article.card"), (n) => this._parseGridCard(n));
-          return { comics: comics, maxPage: this._maxPage(doc, "nav.pager") };
+          const comics = this._collect(doc.querySelectorAll("article.table-row"), (n) => this._parseRankRow(n));
+          return { comics: comics, maxPage: 1 };
         } finally {
           doc.dispose();
         }
