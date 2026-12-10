@@ -22,5 +22,13 @@
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/manben.js",
     "version": "1.0.1",
     "description": "漫本（manben.com）在线漫画源：支持最近更新、人气榜、评分榜、分类筛选、搜索、详情与章节阅读。"
+  },
+  {
+    "name": "漫客栈",
+    "key": "mkzhan",
+    "fileName": "sources/mkzhan.js",
+    "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mkzhan.js",
+    "version": "1.0.0",
+    "description": "漫客栈（mkzhan.com）在线漫画源：支持最近更新、人气榜、新作榜、分类筛选、搜索、详情与章节阅读。"
   }
 ]
