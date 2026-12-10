@@ -4,7 +4,7 @@
     "key": "guazimanhua",
     "fileName": "sources/guazimanhua.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/guazimanhua.js",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "瓜子漫画（guazimanhua.com）在线漫画源：最近更新、人气榜、新作榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
@@ -12,7 +12,7 @@
     "key": "tuku",
     "fileName": "sources/tuku.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/tuku.js",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "图库漫画（tuku.cc）在线漫画源：最近更新、人气榜、新作榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
@@ -20,7 +20,7 @@
     "key": "manben",
     "fileName": "sources/manben.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/manben.js",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "漫本（manben.com）在线漫画源：最近更新、人气榜、评分榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
@@ -28,7 +28,7 @@
     "key": "mkzhan",
     "fileName": "sources/mkzhan.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mkzhan.js",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "漫客栈（mkzhan.com）在线漫画源：最近更新、人气榜、新作榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
@@ -36,7 +36,7 @@
     "key": "pica",
     "fileName": "sources/pica.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/pica.js",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "哔咔漫画（bikawebapp.com）在线漫画源：PicaWeb 网页版接口，最近更新、浏览榜、最多喜欢，支持多线路自动切换与自定义接口地址、分类筛选、搜索、详情与章节阅读，需登录账号。"
   },
   {
@@ -44,7 +44,7 @@
     "key": "jmcomic",
     "fileName": "sources/jmcomic.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/jmcomic.js",
-    "version": "1.0.0",
-    "description": "禁漫天堂（18comic.vip / 18comic.org / jmcomic.me 等镜像）在线漫画源：走 APP 接口（同域 JSON），多候选域名并发测速切换与失败回退，最近更新、总排行、最多喜欢，支持自定义入口与图床、分类筛选、搜索、详情与章节阅读；R-18 内容，需自行确认年龄与所在地法规。"
+    "version": "1.1.0",
+    "description": "禁漫天堂（18comic.vip / 18comic.org / jmcomic.me 等镜像）在线漫画源：APP 接口（同域加密 JSON）+ jcomic.net 网页线路双通路，接口域失效时自动降级网页解析；最近更新、同人、短篇，支持自定义入口/路径前缀/图床、多线路测速切换、分类筛选、搜索、详情与章节阅读；R-18 内容，需自行确认年龄与所在地法规。"
   }
 ]
