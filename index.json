@@ -14,5 +14,13 @@
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/tuku.js",
     "version": "1.0.0",
     "description": "图库漫画（tuku.cc）在线漫画源：支持最近更新、人气榜、新作榜、分类筛选、搜索、详情与章节阅读。"
+  },
+  {
+    "name": "漫本",
+    "key": "manben",
+    "fileName": "sources/manben.js",
+    "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/manben.js",
+    "version": "1.0.0",
+    "description": "漫本（manben.com）在线漫画源：支持最近更新、人气榜、评分榜、分类筛选、搜索、详情与章节阅读。"
   }
 ]
