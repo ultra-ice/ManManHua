@@ -36,7 +36,7 @@
     "key": "pica",
     "fileName": "sources/pica.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/pica.js",
-    "version": "1.0.4",
-    "description": "哔咔漫画（bikawebapp.com）在线漫画源：PicaWeb 网页版接口，支持最近更新、浏览榜、最多喜欢、分类筛选、搜索、详情与章节阅读；多分流线路并发测速选优 + 最快线路缓存 + 自动回退，需登录账号。"
+    "version": "1.0.5",
+    "description": "哔咔漫画（bikawebapp.com）在线漫画源：PicaWeb 网页版接口，支持最近更新、浏览榜、最多喜欢、分类筛选、搜索、详情与章节阅读；支持自定义接口地址与线路偏好、多线路并发测速选优 + 最快线路缓存 + 自动回退，需登录账号。"
   }
 ]

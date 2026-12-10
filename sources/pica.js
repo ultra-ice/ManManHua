@@ -19,6 +19,12 @@
  *           并发探测各线路 /status.json（2.5s 超时），按「可达 + 响应耗时」加权排序，
  *           首选耗时最短者；最优线路 id 落 cookie(pica_line) + 进程内存，跨会话复用；
  *           测速全部失败时退回原顺序回退，不阻塞任何请求。
+ *   v1.0.5：① 新增源设置 `apiBase`（自定义接口地址，留空=自动测速选线）、`apiLine`
+ *           （内置线路偏好）、`imgReferer`（图床防盗链兼容）；自定义地址做规范化清洗
+ *           （补协议、去尾斜杠、主站/picaapi 前缀纠正、误粘接口路径剔除、去重去重探测）。
+ *           ② 图片：`onImageLoad` / `onThumbnailLoad` 共用 `_imgHeaders()`，官方图床
+ *           按 no-referrer 只发 UA（避免跨站 Referer 被 403），自定义图床才补 Referer；
+ *           `_imgUrl` 统一做协议升级、域名改写与斜杠折叠，杜绝 `//` 与 `/static` 重复。
  *
  * 【一、站点形态：纯 SPA，无 HTML 可解析】
  *  入口页只有 3.7 KB 的挂载壳（<div id="root"> + boot-guardian），
@@ -127,9 +133,9 @@
  *  2. 各接口 data 的具体字段是否存在偏差：本源按前端解析器契约实现，且对
  *     `comics` 为对象（.docs）或数组两种形态、`thumb` 为对象或字符串均做兼容。
  *  3. 图床是否校验 Referer / UA：`storage*.picacomic.com` / `s3.picacomic.com`
- *     在本机网络时通时断（一次 301 一次连接失败），始终没取到真实图片，故防盗链未验证；
- *     本源对看图与封面统一只补 UA + Referer（前端是 no-referrer 行为），若发现被拒，
- *     把 onImageLoad / onThumbnailLoad 的 Referer 去掉即可。
+ *     在本机网络时通时断（一次 301 一次连接失败），始终没取到真实图片，故防盗链未验证。
+ *     v1.0.5 起改为：官方图床只发 UA（对齐前端 no-referrer，避免跨站 Referer 反被 403），
+ *     自定义图床才附 Referer；仍可被拒时，在源设置里打开「图床附带 Referer」再试。
  *  4. 章节 order 是否从 0 开始：本源允许 0，按 1..N 处理。
  *  5. `/comics/leaderboard` 是否支持 page：本源传 page 但只取第一页（maxPage=1）。
  *  6. 题材分类名：`/categories` 需登录才能取，本源内置一组常见分类名，
@@ -176,8 +182,33 @@ const PICA_PROBE_RETRY = 60 * 1000;
 /** 最快线路落盘用的 cookie 键（值 = 线路 id，如 proxy4_direct） */
 const PICA_LINE_COOKIE = "pica_line";
 
-/** 最快线路的进程内副本（跨实例复用，避免每次都读 cookie） */
-let PICA_LINE_MEM = -1;
+/** 最优线路的进程内副本（存线路 id，跨实例复用，避免每次都读 cookie） */
+let PICA_LINE_MEM = "";
+
+/** 主站 / 网页版域名：用户直接粘入口页地址时，自动改写成官方接口域名 */
+const PICA_WEB_HOSTS = [
+  "bikawebapp.com",
+  "www.bikawebapp.com",
+  "manhuabika.com",
+  "www.manhuabika.com",
+  "picacomic.com",
+  "www.picacomic.com",
+  "m.picacomic.com",
+  "api.picacomic.com"
+];
+
+/** 分流域名：用户漏填 `picaapi.` 前缀时自动补齐（part26.art / go2778.com …） */
+const PICA_PROXY_DOMAINS = [
+  "part26.art",
+  "part26.click",
+  "part26.help",
+  "part26.sbs",
+  "part26.top",
+  "go2778.com"
+];
+
+/** 图床兜底域名（旧 bidobido 图床与空 fileServer 都走它） */
+const PICA_IMG_FALLBACK = "https://s3.picacomic.com";
 
 /** 签名常量：由 PicaWeb 前端 live 协议内置材料解码得到（详见文件头第三节） */
 const PICA_SIG_KEY =
@@ -246,7 +277,7 @@ class PicaSource extends ComicSource {
 
   key = "pica";
 
-  version = "1.0.4";
+  version = "1.0.5";
 
   minAppVersion = "1.16.0";
 
@@ -260,6 +291,42 @@ class PicaSource extends ComicSource {
     Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "zh-CN,zh;q=0.9",
     Referer: PICA_WEB + "/"
+  };
+
+  /* ================================================================
+   * 源设置（Venera 源详情页「设置」里渲染）
+   * ================================================================ */
+
+  settings = {
+    /** 自定义接口地址：留空 = 内置候选线路 + 自动测速选优 */
+    apiBase: {
+      title: "自定义接口地址（留空自动选择）",
+      type: "input",
+      validator: null,
+      default: ""
+    },
+    /** 内置线路偏好：默认 auto，交给测速决定；选了具体线路则固定优先它 */
+    apiLine: {
+      title: "线路偏好",
+      type: "select",
+      options: [
+        { value: "auto", text: "自动测速（推荐）" },
+        { value: "proxy2_direct", text: "分流2 · part26.art" },
+        { value: "proxy3_direct", text: "分流3 · part26.click" },
+        { value: "proxy4_direct", text: "分流4 · part26.help" },
+        { value: "proxy5_direct", text: "分流5 · part26.sbs" },
+        { value: "proxy6_direct", text: "分流6 · part26.top" },
+        { value: "proxy1_direct", text: "分流1 · go2778.com" },
+        { value: "official_direct", text: "官方直连 · picaapi.picacomic.com" }
+      ],
+      default: "auto"
+    },
+    /** 图床防盗链兼容：官方图床默认不带 Referer（对齐前端 no-referrer） */
+    imgReferer: {
+      title: "图床附带 Referer（自建图床防盗链用）",
+      type: "switch",
+      default: false
+    }
   };
 
   /* 运行期状态（同一次会话内复用） */
@@ -291,6 +358,20 @@ class PicaSource extends ComicSource {
 
   /** 整次请求全部线路失败（未拿到任何响应）的连续次数 */
   _failStreak = 0;
+
+  /** 有效线路表缓存（自定义地址 / 线路偏好变化时自动重建） */
+  _linesCache = null;
+
+  /** 有效线路表的构建指纹（自定义规范化地址 + 线路偏好） */
+  _linesKey = "";
+
+  /** 自定义地址规范化结果缓存（原始串 → 规范化串） */
+  _normCacheRaw = null;
+
+  _normCacheVal = "";
+
+  /** 用户指定线路的「暂时跳过」截止时间（连挂 2 次后 60s 内不优先它） */
+  _prefSkipUntil = 0;
 
   /** nonce 计数器 */
   _seq = 1;
@@ -482,6 +563,193 @@ class PicaSource extends ComicSource {
   }
 
   /* ================================================================
+   * 源设置 & 接口地址规范化（v1.0.5）
+   * ================================================================ */
+
+  /** 读设置项：没有 loadSetting、键不存在或抛错时一律返回默认值 */
+  _setting(key, dft) {
+    try {
+      if (typeof this.loadSetting !== "function") return dft;
+      const v = this.loadSetting(key);
+      if (v === undefined || v === null) return dft;
+      return v;
+    } catch (e) {
+      return dft;
+    }
+  }
+
+  /** 用户填写的自定义接口地址（已规范化；留空返回 ""） */
+  _customBase() {
+    const raw = this._s(this._setting("apiBase", "")).trim();
+    if (!raw) {
+      this._normCacheRaw = "";
+      this._normCacheVal = "";
+      return "";
+    }
+    if (this._normCacheRaw === raw) return this._normCacheVal;
+    const v = this._normBase(raw);
+    this._normCacheRaw = raw;
+    this._normCacheVal = v;
+    return v;
+  }
+
+  /**
+   * 接口地址规范化。容忍用户的常见填法：
+   *   `picaapi.part26.art`            → https://picaapi.part26.art
+   *   `part26.click`                  → https://picaapi.part26.click（自动补 picaapi. 前缀）
+   *   `https://picaapi.part26.art/`   → 去掉末尾斜杠
+   *   `https://bikawebapp.com/`       → https://picaapi.picacomic.com（主站域名纠正）
+   *   `//picaapi.part26.art`          → https://picaapi.part26.art
+   *   `…/comics`、`…/status.json`     → 剔除误粘的接口路径
+   * 完全无法识别时返回 ""（视为未填写，走内置线路）。
+   */
+  _normBase(raw) {
+    let s = this._s(raw).trim();
+    if (!s) return "";
+    // 去掉粘贴时带上的引号 / 尖括号
+    s = s.replace(/^[<"'`\s]+/, "").replace(/[>"'`\s]+$/, "");
+    if (!s) return "";
+    // 协议相对写法
+    if (s.indexOf("//") === 0) s = "https:" + s;
+
+    let scheme = "https";
+    let rest = s;
+    const mm = s.match(/^([a-zA-Z][a-zA-Z0-9+.\-]*):\/\//);
+    if (mm) {
+      const sch = this._s(mm[1]).toLowerCase();
+      scheme = sch === "http" ? "http" : "https";
+      rest = s.slice(mm[0].length);
+    }
+    while (rest.charAt(0) === "/") rest = rest.slice(1);
+
+    let host = rest;
+    let tail = "";
+    const cut = rest.indexOf("/");
+    if (cut >= 0) {
+      host = rest.slice(0, cut);
+      tail = rest.slice(cut);
+    }
+    const at = host.lastIndexOf("@");
+    if (at >= 0) host = host.slice(at + 1);
+    host = this._s(host).trim().toLowerCase();
+    if (!host) return "";
+
+    if (PICA_WEB_HOSTS.indexOf(host) >= 0) {
+      // 粘的是网页版入口 → 换成官方接口域名，路径一律丢弃
+      host = "picaapi.picacomic.com";
+      tail = "";
+    } else {
+      if (host.indexOf("www.") === 0) host = host.slice(4);
+      // 漏填 picaapi. 前缀（part26.art / xxx.part26.art / go2778.com）→ 自动补齐
+      if (host.indexOf("picaapi.") !== 0) {
+        for (let i = 0; i < PICA_PROXY_DOMAINS.length; i++) {
+          const d = PICA_PROXY_DOMAINS[i];
+          if (host === d || host.slice(-(d.length + 1)) === "." + d) {
+            host = "picaapi." + host;
+            break;
+          }
+        }
+      }
+    }
+
+    // 域名合法性兜底：至少要有「.」或端口，或就是 localhost
+    if (host.indexOf(".") < 0 && host.indexOf(":") < 0 && host !== "localhost") return "";
+    if (!/^[a-z0-9._\-:\[\]]+$/.test(host)) return "";
+
+    // 路径清洗：折叠多斜杠、去尾斜杠、剔除误粘的接口路径
+    tail = this._s(tail).replace(/\/{2,}/g, "/");
+    while (tail.length > 1 && tail.charAt(tail.length - 1) === "/") {
+      tail = tail.slice(0, -1);
+    }
+    const drop = ["/status.json", "/comics/leaderboard", "/comics", "/auth/sign-in"];
+    let guard = 0;
+    let changed = true;
+    while (changed && guard < 4) {
+      changed = false;
+      guard++;
+      const lowTail = tail.toLowerCase();
+      for (let i = 0; i < drop.length; i++) {
+        const d = drop[i];
+        if (lowTail.length >= d.length && lowTail.slice(-d.length) === d) {
+          tail = tail.slice(0, tail.length - d.length);
+          while (tail.length > 0 && tail.charAt(tail.length - 1) === "/") {
+            tail = tail.slice(0, -1);
+          }
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (tail === "/") tail = "";
+
+    return scheme + "://" + host + tail;
+  }
+
+  /** 用户选定的内置线路 id（auto = ""） */
+  _prefLineId() {
+    const v = this._s(this._setting("apiLine", "auto")).trim();
+    if (!v || v === "auto") return "";
+    for (let i = 0; i < PICA_LINES.length; i++) {
+      if (PICA_LINES[i].id === v) return v;
+    }
+    return "";
+  }
+
+  /** 有效线路表：自定义地址（若有）排最前，再接内置候选，按 host 去重 */
+  _allLines() {
+    const base = this._customBase();
+    const pref = this._prefLineId();
+    const key = base + "|" + pref;
+    if (this._linesKey === key && this._linesCache) return this._linesCache;
+
+    const list = [];
+    if (base) list.push({ id: "custom", name: "自定义接口", host: base });
+    for (let i = 0; i < PICA_LINES.length; i++) list.push(PICA_LINES[i]);
+
+    const seen = {};
+    const uniq = [];
+    for (let i = 0; i < list.length; i++) {
+      const h = this._s(list[i].host).toLowerCase().replace(/\/+$/, "");
+      if (!h || seen[h]) continue;
+      seen[h] = true;
+      uniq.push(list[i]);
+    }
+
+    this._linesKey = key;
+    this._linesCache = uniq;
+    // 线路表变了：测速结果与记忆线路全部作废，重新选线（用户改了设置即视为新意图）
+    this._lineBest = -1;
+    this._lineMs = [];
+    this._lineFails = [];
+    this._probeAt = 0;
+    this._probeOK = false;
+    this._prefSkipUntil = 0;
+    return uniq;
+  }
+
+  /** 首选线路下标：自定义地址固定第一；否则取线路偏好；都没有 → -1（纯测速） */
+  _preferIdx() {
+    const list = this._allLines();
+    let idx = -1;
+    if (this._customBase()) {
+      idx = 0;
+    } else {
+      const pref = this._prefLineId();
+      if (pref) {
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].id === pref) {
+            idx = i;
+            break;
+          }
+        }
+      }
+    }
+    // 用户指定的线路连续两次硬失败 → 60s 内先不挡在前面，交给候选线路兜底
+    if (idx >= 0 && new Date().getTime() < this._num(this._prefSkipUntil, 0)) return -1;
+    return idx;
+  }
+
+  /* ================================================================
    * 线路测速选优（v1.0.4）
    * —— 目标：首次请求 / 缓存过期 / 连续失败时，用最短的等待选出最快线路，
    *    之后所有接口（列表、搜索、详情、章节、看图分页）都从该线路起跑。
@@ -600,7 +868,7 @@ class PicaSource extends ComicSource {
    * _lineMs，供下一次排序使用。
    */
   async _doProbe() {
-    const lines = PICA_LINES;
+    const lines = this._allLines();
     const total = lines.length;
     const weights = [];
 
@@ -624,6 +892,12 @@ class PicaSource extends ComicSource {
           /* ignore */
         }
         graceTimer = null;
+      }
+
+      // 线路表在测速期间被改动（用户改了设置）→ 索引已错位，丢弃这批结果
+      if (this._linesCache !== lines) {
+        if (open) open();
+        return;
       }
 
       this._lineMs = weights;
@@ -691,6 +965,7 @@ class PicaSource extends ComicSource {
 
   /**
    * 确保有一条「可用首选线路」。
+   *  · 用户填了自定义接口地址 / 选了固定线路 → 尊重用户选择，测速只给兜底线路排序；
    *  · 缓存有效（10 分钟）→ 零开销直接返回；
    *  · 已有记忆线路（cookie / 进程内存）→ 后台测速预热，本次请求立刻用旧线路发出；
    *  · 冷启动（没有任何记忆）→ 等这次测速（内部有 grace 早收口，约「最快线路 + 180ms」）；
@@ -701,6 +976,21 @@ class PicaSource extends ComicSource {
     if (!this._lineRestored) {
       this._lineRestored = true;
       this._restoreLine();
+    }
+
+    // 用户显式指定：自定义地址（或固定线路）直接作首选，绝不因测速而改写
+    const prefIdx = this._preferIdx();
+    if (prefIdx >= 0 && !force) {
+      if (this._probeAt === 0) this._startProbe(); // 静默预热，不阻塞本次请求
+      return prefIdx;
+    }
+    if (prefIdx >= 0 && force) {
+      try {
+        await this._startProbe();
+      } catch (e) {
+        /* ignore */
+      }
+      return prefIdx;
     }
 
     const now = new Date().getTime();
@@ -737,9 +1027,10 @@ class PicaSource extends ComicSource {
     return await this._ensureLine(true);
   }
 
-  /** 线路尝试顺序：首选 → 其余按测速权重升序 → 未测出的按原顺序垫底 */
+  /** 线路尝试顺序：用户选择 → 测速最优 → 其余按权重升序 → 未测出的按原顺序垫底 */
   _lineOrder() {
-    const total = PICA_LINES.length;
+    const list = this._allLines();
+    const total = list.length;
     const out = [];
     const used = [];
     const push = (i) => {
@@ -749,6 +1040,7 @@ class PicaSource extends ComicSource {
       }
     };
 
+    push(this._preferIdx());
     push(this._lineBest);
 
     const rest = [];
@@ -767,11 +1059,22 @@ class PicaSource extends ComicSource {
     return out;
   }
 
-  /** 记录一次线路硬失败；首选线路连挂 2 次即作废测速缓存，下次请求重测 */
+  /**
+   * 记录一次线路硬失败。
+   *  · 测速首选线路连挂 2 次 → 作废测速缓存，下次请求重测；
+   *  · 用户指定线路（自定义地址 / 固定线路）连挂 2 次 → 60s 内先跳过它，避免每次白撞。
+   */
   _noteLineFail(idx) {
     if (idx < 0) return;
     const n = this._num(this._lineFails[idx], 0) + 1;
     this._lineFails[idx] = n;
+    if (idx === this._preferIdx() && n >= 2) {
+      this._lineFails[idx] = 0;
+      this._prefSkipUntil = new Date().getTime() + PICA_PROBE_RETRY;
+      this._probeAt = 0;
+      this._probeOK = false;
+      return;
+    }
     if (idx === this._lineBest && n >= 2) {
       this._lineFails[idx] = 0;
       this._probeAt = 0;
@@ -783,13 +1086,7 @@ class PicaSource extends ComicSource {
   _saveLine(id) {
     const v = this._s(id).trim();
     if (!v) return;
-    PICA_LINE_MEM = -1;
-    for (let i = 0; i < PICA_LINES.length; i++) {
-      if (PICA_LINES[i].id === v) {
-        PICA_LINE_MEM = i;
-        break;
-      }
-    }
+    PICA_LINE_MEM = v;
     try {
       Network.setCookies(PICA_WEB + "/", [
         { name: PICA_LINE_COOKIE, value: v, domain: "bikawebapp.com" }
@@ -816,23 +1113,16 @@ class PicaSource extends ComicSource {
         // 读 cookie 失败按「无缓存」处理，交给测速
       }
     }
+    if (!id) id = this._s(PICA_LINE_MEM).trim();
+    if (!id) return;
 
-    let idx = -1;
-    if (id) {
-      for (let i = 0; i < PICA_LINES.length; i++) {
-        if (PICA_LINES[i].id === id) {
-          idx = i;
-          break;
-        }
+    const lines = this._allLines();
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].id === id) {
+        this._lineBest = i;
+        this._lineIdx = i;
+        return;
       }
-    }
-    if (idx < 0) {
-      const m = this._num(PICA_LINE_MEM, -1);
-      if (m >= 0 && m < PICA_LINES.length) idx = m;
-    }
-    if (idx >= 0) {
-      this._lineBest = idx;
-      this._lineIdx = idx;
     }
   }
 
@@ -864,7 +1154,7 @@ class PicaSource extends ComicSource {
 
     for (let n = 0; n < total; n++) {
       const idx = order[n];
-      const line = PICA_LINES[idx];
+      const line = this._allLines()[idx];
       const url = line.host + p;
 
       let res = null;
@@ -936,6 +1226,8 @@ class PicaSource extends ComicSource {
       this._lastStatus = status;
       this._failStreak = 0;
       this._lineFails[idx] = 0;
+      // 用户指定线路恢复正常 → 解除「暂不优先」
+      if (line.id === "custom" || line.id === this._prefLineId()) this._prefSkipUntil = 0;
       // 实测能跑通的线路就是当前最优：晋升为首选并落盘，
       // 这样即使测速把某条线路排在前面、实际请求却被它挡下，也不会每次都先撞一次墙。
       if (idx !== this._lineBest) {
@@ -972,10 +1264,17 @@ class PicaSource extends ComicSource {
       );
     }
 
+    const base = this._customBase();
     throw new Error(
       "哔咔漫画：所有线路均不可用（最后错误：" +
         (lastMsg || "未知") +
-        "）。下次请求会自动重新测速选线；请确认当前网络能访问 picaapi 分流域名。"
+        "）。" +
+        (base
+          ? "当前在用自定义接口 " +
+            base +
+            "，请检查该地址是否可访问、是否需要代理或额外路径前缀；"
+          : "下次请求会自动重新测速选线；") +
+        "并确认当前网络能访问 picaapi 分流域名。"
     );
   }
 
@@ -1139,37 +1438,85 @@ class PicaSource extends ComicSource {
    * ================================================================ */
 
   /**
-   * 图片/封面：fileServer + "/static" + "/" + path
-   * 旧图床（file.bidobido.xyz / storage-b.bidobido.xyz）统一改写为 s3.picacomic.com/static。
+   * 图片地址：fileServer(+ "/static") + "/" + path
+   * 兼容要点（v1.0.5）：
+   *  · path 可能是完整地址 / 协议相对地址（`//host/x.jpg`）→ 直接升级为 https 后返回；
+   *  · fileServer 缺协议 → 补 https；`http://` 的官方图床 → 升级 https（明文请求会被拒）；
+   *  · 旧图床（file.bidobido.xyz / storage-b.bidobido.xyz）统一改写为 s3.picacomic.com；
+   *  · `[host]` 若已以 /static 结尾不再重复拼，path 里多写的 `static/`、多余斜杠全部折叠，
+   *    杜绝 `//static/static//x.jpg` 这类被 CDN 判 404/403 的畸形地址。
    */
   _imgUrl(fileServer, path) {
     let server = this._s(fileServer).trim();
     let rel = this._s(path).trim();
     if (!rel) return "";
 
-    // path 本身可能就是完整地址
-    if (rel.indexOf("http://") === 0 || rel.indexOf("https://") === 0) {
-      return rel.indexOf("http://") === 0 ? "https://" + rel.slice(7) : rel;
+    // 1) path 本身是绝对地址 / 协议相对地址
+    if (rel.indexOf("//") === 0) rel = "https:" + rel;
+    if (/^https?:\/\//i.test(rel)) {
+      return this._cleanUrl(this._rewriteImgHost(rel));
     }
 
-    if (!server) server = "https://s3.picacomic.com";
+    // 2) fileServer 归位
+    if (!server) server = PICA_IMG_FALLBACK;
+    if (server.indexOf("//") === 0) server = "https:" + server;
+    else if (!/^https?:\/\//i.test(server)) server = "https://" + server;
+    server = this._rewriteImgHost(server);
     server = server.replace(/\/+$/, "");
+    if (!/\/static$/i.test(server)) server += "/static";
 
-    if (
-      server.indexOf("file.bidobido.xyz") >= 0 ||
-      server.indexOf("storage-b.bidobido.xyz") >= 0
-    ) {
-      server = "https://s3.picacomic.com";
-    }
-
-    if (!/\/static$/.test(server)) server += "/static";
-
+    // 3) 相对路径归一
+    rel = rel.replace(/\/{2,}/g, "/");
     rel = rel.replace(/^\/+/, "");
-    if (rel.indexOf("static/") === 0) rel = rel.slice(7);
+    if (/^static\//i.test(rel)) rel = rel.slice(7);
+    rel = rel.replace(/^\/+/, "");
 
-    let url = server + "/" + rel;
-    if (url.indexOf("http://") === 0) url = "https://" + url.slice(7);
-    return url;
+    return this._cleanUrl(server + (rel ? "/" + rel : ""));
+  }
+
+  /** 图床域名归一：旧 bidobido 图床 → s3.picacomic.com，http 一律升 https */
+  _rewriteImgHost(u) {
+    let s = this._s(u).trim();
+    if (!s) return "";
+    const low = s.toLowerCase();
+    if (low.indexOf("bidobido") >= 0) return PICA_IMG_FALLBACK;
+    return s;
+  }
+
+  /** 统一 clean：协议小写、http 升 https、路径段多余斜杠折叠 */
+  _cleanUrl(u) {
+    let s = this._s(u).trim();
+    if (!s) return "";
+    if (s.indexOf("//") === 0) s = "https:" + s;
+    const m = s.match(/^(https?):\/\//i);
+    if (!m) return s;
+    s = "https://" + s.slice(m[0].length);
+    const cut = s.indexOf("/", 8);
+    if (cut < 0) return s;
+    const head = s.slice(0, cut);
+    const tail = s.slice(cut).replace(/\/{2,}/g, "/");
+    return head + tail;
+  }
+
+  /**
+   * 图片/封面请求头（onImageLoad 与 onThumbnailLoad 共用，保证两者完全一致）。
+   *  · 官方图床（picacomic.com / bidobido）：**只带 UA**，对齐前端 `no-referrer`——
+   *    带跨站 Referer 反而可能被 CDN 判防盗链 403；
+   *  · 自定义 / 自建图床：默认也走 no-referrer，用户可在设置里打开「附带 Referer」再加；
+   *  · 绝不带 `accept: application/vnd.picacomic.com.v1+json` 与 authorization（那是接口头，
+   *    对图片 CDN 属无效头，部分网关会直接 400）。
+   */
+  _imgHeaders(url) {
+    const u = this._s(url).toLowerCase();
+    const official = u.indexOf("picacomic.com") >= 0 || u.indexOf("bidobido") >= 0;
+    const withRef = this._setting("imgReferer", false) === true;
+
+    const headers = {
+      "user-agent": PICA_UA,
+      accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+    };
+    if (!official || withRef) headers.referer = PICA_WEB + "/";
+    return headers;
   }
 
   /** 从 {fileServer,path} 或字符串取图 */
@@ -1759,25 +2106,18 @@ class PicaSource extends ComicSource {
     },
 
     /**
-     * 看图请求头。
-     * 图床为 storage*.picacomic.com / s3.picacomic.com；
-     * 前端取图走 no-referrer，本源仍统一补 UA + Referer（两者配置完全一致），
-     * 若将来发现被拒，去掉这两个头即可（详见文件头「待实测确认」第 3 条）。
+     * 看图请求头：与 onThumbnailLoad 共用 `_imgHeaders()`，两者必然一致。
+     * 图床为 storage*.picacomic.com / s3.picacomic.com / s3.picacomic.com（旧 bidobido 已改写）；
+     * 官方图床按前端 no-referrer 只发 UA，避免带错 Referer 被 CDN 判防盗链。
      */
     onImageLoad: (url) => ({
-      url: url,
-      headers: {
-        "User-Agent": PICA_UA,
-        Referer: PICA_WEB + "/"
-      }
+      url: this._s(url) ? this._cleanUrl(this._rewriteImgHost(this._s(url))) : this._s(url),
+      headers: this._imgHeaders(url)
     }),
 
     onThumbnailLoad: (url) => ({
-      url: url,
-      headers: {
-        "User-Agent": PICA_UA,
-        Referer: PICA_WEB + "/"
-      }
+      url: this._s(url) ? this._cleanUrl(this._rewriteImgHost(this._s(url))) : this._s(url),
+      headers: this._imgHeaders(url)
     })
   };
 
