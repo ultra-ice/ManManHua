@@ -58,17 +58,49 @@
  *  1. 域名连通性：8 个内置候选并非全部可达，需在目标网络下看哪条通（本源会自动测速）；
  *     发布页发现的域名一律视为「未核验」，只作补充候选。
  *  2. 网页域（18comic.vip 等）是否与镜像域一样接受 APP 头并返回 JSON —— 本源按「是」实现；
- *     若实际只返回 HTML，会表现为「解密失败」，此时把 apiBase 指到可用的镜像域。
+ *     若实际只返回 HTML，会明确报「返回 HTML 网页（该入口没走 JSON 接口）」并自动换线。
  *  3. 包名占位 com.example.app 是否仍被接受（若服务端收紧，换成真实包名）。
  *  4. APP 版本号 2.0.16 与服务端校验是否匹配（tokenparam 第二位）。
  *  5. 图床是否校验 Referer / X-Requested-With：本源默认两者都带，可用开关关掉 Referer。
  *  6. 详情页 web URL 形态：本源按 /album/<id> 拼接，仅影响「用浏览器打开」，不影响解析。
  *  7. 未登录可读范围：部分作品需登录，401 会给出「需要登录」提示，而不是当作线路故障。
  *
- * 【六、变更记录】
+ * 【六、HTTP 200 但响应体不是 JSON 时怎么判（v1.0.0 修订新增）】
+ *  站点各域名（尤其网页域与被风控的镜像）会用 200 直接回网页，JSON.parse 只会抛
+ *  「Unexpected token <」这种看不出问题所在的异常。本源改为「先体检形态，再决定 parse」：
+ *   · 摘要以 "<!doctype" / "<html" 开头        → 该域只提供网页，没走 APP 接口
+ *   · 摘要含 cloudflare / just a moment /
+ *     captcha / 人机验证 / 安全验证            → 命中 CF 盾或风控页
+ *   · 响应体长度 0（摘要显示「」）              → 空响应：节点静默吞请求或被反代截断
+ *   · 像 JSON 但 parse 失败                    → 半截响应（弱网 / 反代截流）
+ *   · 信封能解出 data 但解密抛错              → 域名对、密钥口径不符（包名/版本号被收紧）
+ *  诊断串格式：[线路名] GET /path → HTTP 200 · 原因 · 摘要「前 160 字符」
+ *  需要核实的端点（都在 APP 同域根路径下）：
+ *    GET  /setting?app_img_shunt=1   （测速探针 + 图床）
+ *    GET  /categories/filter         （列表 / 榜单 / 分类）
+ *    GET  /search                    （搜索）
+ *    GET  /album?id=                 （详情）
+ *    GET  /chapter?id=               （章节图片）
+ *    POST /login                     （登录）
+ *  若某域只对其中部分路径返回 JSON，说明它是「网页域 + 部分反代」，不要放进候选线路。
+ *
+ * 【七、变更记录】
  *  v1.0.0 首版：多候选域名 + 并发测速选优 + 失败回退 + 自定义入口/图床；
  *         分类 / 搜索 / 详情 / 章节 / 图片全套解析；章节统一「旧 → 新」；
  *         与仓库其余 5 源统一 version 1.0.0、3 栏 explore、「禁漫天堂·」前缀。
+ *  v1.0.0 修订（容错加固）：
+ *         ① 响应体检：去 BOM/空白 → 形态判定（json / html / wall / empty / text / bad）
+ *            → 只有确认是 JSON 才 parse，HTML 与空响应不再抛模糊的解析异常；
+ *         ② 诊断日志统一格式（线路 + 方法/路径 + 状态 + 原因 + 160 字压缩摘要），
+ *            区分「网页」「拦截页」「空响应」「解密失败」四类；
+ *         ③ 测速阶段同样严格校验：200 + HTML 的线路直接判死（旧版给 +800 权重，
+ *            会让只回网页的线路混进可用名单并被选为最优）；
+ *         ④ 业务请求遇到非 JSON / 解密失败：该线路权重置 -1、清测速缓存、立刻换下一条；
+ *            不再停留在同一条失效线路上反复报错；
+ *         ⑤ 全挂时汇总逐条原因；同时清空 _lineMs/_lineFails/_lineBest 与测速缓存，
+ *            下一次请求强制重新全量测速，不死锁在旧缓存；
+ *         ⑥ Accept 改为声明 JSON 预期（application/json, text/plain 加通配兜底），
+ *            降低拿到网页的概率。
  * ==================================================================
  */
 
@@ -140,6 +172,52 @@ const JM_ORDERS = ["mr", "mv", "mv_m", "mv_w", "mv_t", "mp", "tf"];
 /** UA：对齐 APP webview（Android System WebView） */
 const JM_UA =
   "Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0.0.0 Mobile Safari/537.36";
+
+/**
+ * 诊断摘要长度（可见字符）：120~200 之间足够分辨「网页 / 拦截页 / 空响应」，
+ * 又不至于把错误弹窗刷爆。
+ */
+const JM_SNIPPET_LEN = 160;
+
+/** HTML 特征（小写匹配）：命中即判定「这条线路给的是网页，不是接口 JSON」 */
+const JM_HTML_MARKS = [
+  "<!doctype",
+  "<html",
+  "<head",
+  "<body",
+  "<meta ",
+  "<script",
+  "<title",
+  "<div",
+  "<a href"
+];
+
+/**
+ * 拦截 / 验证页特征（小写匹配）：Cloudflare 盾、人机验证、跳转提示页、维护页。
+ * 这些页面常见「HTTP 200 + 完整 HTML」，最容易把死线路误判成可用线路。
+ */
+const JM_WALL_MARKS = [
+  "cloudflare",
+  "cf-chl",
+  "cf_chl",
+  "challenge-platform",
+  "just a moment",
+  "attention required",
+  "cf-error",
+  "captcha",
+  "recaptcha",
+  "verify you are human",
+  "checking your browser",
+  "access denied",
+  "人机验证",
+  "安全验证",
+  "访问验证",
+  "请稍候",
+  "请开启javascript",
+  "拒绝访问",
+  "访问受限",
+  "网站维护"
+];
 
 /** 最优线路的进程内副本（存线路 id，跨实例复用） */
 let JM_LINE_MEM = "";
@@ -228,6 +306,12 @@ class JmcomicSource extends ComicSource {
 
   /** 各线路连续硬失败计数（首选线路连挂 2 次即作废测速缓存） */
   _lineFails = [];
+
+  /** 各线路本轮不可用的原因（诊断用，随测速 / 请求刷新） */
+  _lineWhy = [];
+
+  /** 最近的诊断日志（宿主没有 console 时也能靠报错文案回溯） */
+  _diagLog = [];
 
   /** 测速缓存到期时间戳（0 = 从未测速） */
   _probeUntil = 0;
@@ -772,63 +856,234 @@ class JmcomicSource extends ComicSource {
     });
   }
 
+  /* ================================================================
+   * 响应体检 / 诊断
+   * —— 站点各域名对「不带 APP 头」或「被风控」的请求会直接回网页 HTML，
+   *    且状态码通常就是 200。若不做形态校验，JSON.parse 只会抛出
+   *    「Unexpected token <」，既看不出问题，也无法区分是网页、拦截页
+   *    还是真正的密文解密失败。下面这套工具专门把这三类分开。
+   * ================================================================ */
+
+  /** 诊断日志：宿主没有 console 时静默降级（只留在 _diagLog 里，不影响主流程） */
+  _log(msg) {
+    const s = this._s(msg);
+    if (!s) return;
+    this._diagLog.push(s);
+    if (this._diagLog.length > 24) this._diagLog.shift();
+    try {
+      if (typeof console === "object" && console && typeof console.log === "function") {
+        console.log("[jmcomic] " + s);
+      }
+    } catch (e) {
+      /* 宿主无 console：忽略 */
+    }
+  }
+
+  /** 轻量预处理：去 BOM / 零宽字符 / 首尾空白（不做任何内容改写） */
+  _prep(text) {
+    let s = this._s(text);
+    let i = 0;
+    while (i < s.length) {
+      const c = s.charCodeAt(i);
+      if (c !== 0xfeff && c !== 0x200b && c !== 0x200c && c !== 0x200d && c !== 0x0000) break;
+      i++;
+    }
+    if (i > 0) s = s.slice(i);
+    return s.trim();
+  }
+
+  /** 可见摘要：压缩换行 / 连续空白后截断，用于日志与报错 */
+  _brief(text, max) {
+    const n = this._num(max, 0) > 0 ? this._num(max, 0) : JM_SNIPPET_LEN;
+    let s = this._prep(text);
+    if (!s) return "";
+    // 先截前 3 段再做压缩：几百 KB 的 HTML 不必整体扫描
+    if (s.length > n * 3) s = s.slice(0, n * 3);
+    s = s.replace(/[\r\n\t\u0000]+/g, " ");
+    s = s.replace(/[ ]{2,}/g, " ");
+    if (s.charAt(0) === " ") s = s.slice(1);
+    return s.length > n ? s.slice(0, n) + "…" : s;
+  }
+
   /**
-   * 把「HTTP 状态 + 是否解密成功 + 耗时」折算成排序权重（越小越好，-1 = 不可用）。
-   *  · 200 + 解密成功      → 原始耗时（最理想）
-   *  · 200 但解密失败      → 耗时 + 800（能连上，但很可能返回了 HTML 而非接口 JSON）
-   *  · 401 / 403           → 耗时 + 1200（通，但匿名被拒）
-   *  · 其它 4xx            → 耗时 + 1500（通，但口径不符，仍可兜底）
-   *  · 0（网络异常 / 超时）/ 5xx → -1（不可用）
+   * 响应体检：先把「是什么形态」判出来，再决定要不要 JSON.parse。
+   * @returns {{ok:boolean, env:object|null, kind:string, why:string}}
+   *   kind = json | empty | html | wall | text | json_bad
    */
-  _probeWeight(status, ok, ms) {
+  _readEnv(text) {
+    const body = this._prep(text);
+    if (!body) {
+      return { ok: false, env: null, kind: "empty", why: "空响应（HTTP 200 但响应体为空）" };
+    }
+
+    const first = body.charAt(0);
+    // 只看前 8KB：HTML 特征 / CF 盾文案都在页头，没必要把整个 JSON 也小写化一遍
+    const head = body.length > 8192 ? body.slice(0, 8192) : body;
+    const low = head.toLowerCase();
+
+    // 形态一：HTML（可能是正常网页、Cloudflare 盾、人机验证页、跳转提示页）
+    let isHtml = first === "<";
+    // 只有「不是 JSON 起始」时才扫 HTML 标记：避免作品简介里自带 <div/<a href 的
+    // 合法 JSON 被误判成网页（第一字符是 { 或 [ 就直接进 JSON 分支）
+    if (!isHtml && first !== "{" && first !== "[") {
+      for (let i = 0; i < JM_HTML_MARKS.length; i++) {
+        if (low.indexOf(JM_HTML_MARKS[i]) >= 0) {
+          isHtml = true;
+          break;
+        }
+      }
+    }
+    if (isHtml) {
+      for (let i = 0; i < JM_WALL_MARKS.length; i++) {
+        if (low.indexOf(JM_WALL_MARKS[i]) >= 0) {
+          return {
+            ok: false,
+            env: null,
+            kind: "wall",
+            why: "返回拦截/验证页（命中 \"" + JM_WALL_MARKS[i] + "\"）"
+          };
+        }
+      }
+      return { ok: false, env: null, kind: "html", why: "返回 HTML 网页（该入口没走 JSON 接口）" };
+    }
+
+    // 形态二：既不是 JSON 也不是网页（纯文本错误页、反代提示等）
+    if (first !== "{" && first !== "[") {
+      return { ok: false, env: null, kind: "text", why: "返回非 JSON 文本" };
+    }
+
+    // 形态三：像 JSON —— 只有到这里才 parse
+    let env = null;
+    try {
+      env = JSON.parse(body);
+    } catch (e) {
+      env = null;
+    }
+    if (!env || typeof env !== "object") {
+      return { ok: false, env: null, kind: "json_bad", why: "JSON 解析失败（响应可能被截断）" };
+    }
+    return { ok: true, env: env, kind: "json", why: "" };
+  }
+
+  /** 失败原因 → 短标签（汇总报错用） */
+  _whyOf(kind) {
+    if (kind === "empty") return "空响应";
+    if (kind === "html") return "返回 HTML 网页";
+    if (kind === "wall") return "返回拦截/验证页";
+    if (kind === "text") return "返回非 JSON 文本";
+    if (kind === "json_bad") return "JSON 解析失败";
+    if (kind === "nodata") return "响应缺少 data 字段";
+    if (kind === "decrypt") return "密文解密失败";
+    if (kind === "net") return "网络异常/超时";
+    if (kind === "http") return "HTTP 错误";
+    return "未知失败";
+  }
+
+  /**
+   * 生成并记录一条诊断：线路标识 + 请求类型/路径 + HTTP 状态 + 原因 + 响应摘要。
+   * 摘要固定压成一行，日志与最终报错都靠它区分「网页」「拦截页」「空响应」「解密失败」。
+   */
+  _diag(line, method, path, status, text, why) {
+    const name = line ? this._s(line.name) || this._s(line.host) : "未知线路";
+    const snip = this._brief(text);
+    let out = "[" + name + "] " + (method || "GET") + " " + this._s(path) + " → HTTP " + this._num(status, 0);
+    out += " · " + (this._s(why) || "未知");
+    if (snip) out += " · 摘要「" + snip + "」";
+    this._log(out);
+    return out;
+  }
+
+  /**
+   * 把「HTTP 状态 + 响应形态 + 耗时」折算成排序权重（越小越好，-1 = 不可用）。
+   *  · 200 + 可解析可解密的接口 JSON → 原始耗时（唯一「真正可用」）
+   *  · 200 + HTML / 拦截页 / 空响应 / 解析失败 → -1
+   *    （关键修正：以前给「耗时 + 800」会让只回网页的线路混进可用名单）
+   *  · 401 / 403 → 耗时 + 1200（通，但匿名被拒，仍可兜底）
+   *  · 其它 4xx → 耗时 + 1500（通，但口径不符）
+   *  · 0（网络异常 / 超时）/ 3xx / 5xx → -1
+   */
+  _probeWeight(status, kind, ms) {
     const cost = ms >= 0 ? ms : 0;
     if (!status) return -1;
     if (status >= 500) return -1;
-    if (status === 200) return ok ? cost : cost + 800;
+    if (status === 200) return kind === "json" ? cost : -1;
     if (status === 401 || status === 403) return cost + 1200;
     if (status >= 400 && status < 500) return cost + 1500;
-    return cost + 800;
+    return -1;
   }
 
-  /** 探测单条线路：GET {host}/setting?app_img_shunt=1（无需登录），返回 { idx, weight } */
+  /**
+   * 探测单条线路：GET {host}/setting?app_img_shunt=1（无需登录）。
+   * 严格口径：HTTP 200 还不够，必须「解析出 JSON 信封 + data 能解密 + 是对象」才算可用；
+   * 只回 200 HTML 拦截页的线路一律判死，不再被误选为最优。
+   * @returns {{idx:number, weight:number}}
+   */
   async _probeOne(line, idx) {
     const start = new Date().getTime();
     const time = Math.floor(start / 1000);
+    this._lineWhy[idx] = "";
+
+    let res = null;
     try {
-      const res = await this._raceTimeout(
+      res = await this._raceTimeout(
         Network.get(line.host + JM_PROBE_PATH, this._tokenHeaders(time)),
         JM_PROBE_TIMEOUT,
         line.name
       );
-      const ms = Math.max(0, new Date().getTime() - start);
-      const status = res && typeof res.status === "number" ? res.status : 0;
+    } catch (e) {
+      const why = "网络异常/超时（" + (this._s(e && e.message) || "无响应") + "）";
+      this._lineWhy[idx] = why;
+      this._diag(line, "GET", JM_PROBE_PATH, 0, "", why);
+      return { idx: idx, weight: -1 };
+    }
 
-      let ok = false;
-      if (status === 200) {
-        const text = this._s(res && res.body).trim();
-        let env = null;
+    const ms = Math.max(0, new Date().getTime() - start);
+    const status = res && typeof res.status === "number" ? res.status : 0;
+    const text = this._s(res && res.body);
+
+    const seen = this._readEnv(text);
+    let kind = seen.kind;
+    let why = seen.why;
+
+    // 200 但不是 JSON（HTML / 拦截页 / 空响应）时保持 seen 的判定，直接判死
+    if (status === 200 && seen.ok) {
+      const raw = this._s(this._field(seen.env, "data"));
+      if (!raw) {
+        kind = "nodata";
+        why = "响应缺少 data 字段（接口口径不符）";
+      } else {
         try {
-          env = JSON.parse(text);
-        } catch (e) {
-          env = null;
-        }
-        const raw = this._s(this._field(env, "data"));
-        if (raw) {
-          try {
-            const setting = this._decrypt(raw, time);
-            ok = true;
+          const setting = this._decrypt(raw, time);
+          if (!this._obj(setting)) {
+            kind = "decrypt";
+            why = "解密结果不是对象";
+          } else {
+            kind = "json";
+            why = "";
             // 顺带把图床域名带回来（只用第一条成功线路的结果）
             const host = this._clean(this._field(setting, "img_host"));
             if (host && !this._imgCdn) this._imgCdn = host.replace(/\/+$/, "");
-          } catch (e) {
-            ok = false;
           }
+        } catch (e) {
+          kind = "decrypt";
+          why = "密文解密失败（" + (this._s(e && e.message) || "未知") + "）";
         }
       }
-      return { idx: idx, weight: this._probeWeight(status, ok, ms) };
-    } catch (e) {
-      return { idx: idx, weight: -1 };
+    } else if (status !== 200) {
+      kind = "http";
+      why =
+        "HTTP " +
+        status +
+        (status === 401 || status === 403 ? "（匿名被拒，线路本身可达）" : "");
     }
+
+    const weight = this._probeWeight(status, kind, ms);
+    if (kind === "json") return { idx: idx, weight: weight };
+
+    this._lineWhy[idx] = why;
+    // 非 200 时没有可看的响应体，摘要传空，避免日志里出现一串无意义的报错页
+    this._diag(line, "GET", JM_PROBE_PATH, status, status === 200 ? text : "", why);
+    return { idx: idx, weight: weight };
   }
 
   /**
@@ -840,6 +1095,8 @@ class JmcomicSource extends ComicSource {
     const lines = this._allLines();
     const total = lines.length;
     const weights = [];
+    // 每轮测速重新记录诊断（上一轮的失败原因不带到下一轮）
+    this._lineWhy = [];
 
     let best = -1;
     let bestW = 0;
@@ -876,7 +1133,11 @@ class JmcomicSource extends ComicSource {
       if (best >= 0) {
         this._lineBest = best;
         this._lineFails[best] = 0;
+        this._lineWhy[best] = "";
         this._saveLine(lines[best].id);
+      } else if (total > 0) {
+        // 一轮全灭也留痕：便于真机确认是「被墙」「只回网页」还是「密钥口径变了」
+        this._log("测速全失败：" + this._whyLines(lines));
       }
 
       if (open) open();
@@ -1029,13 +1290,29 @@ class JmcomicSource extends ComicSource {
     return out;
   }
 
-  /** 记录一次线路硬失败：首选线路连挂 2 次即作废测速缓存 */
-  _noteLineFail(idx) {
+  /**
+   * 记录一次线路失败。
+   *  · hard = true（网络异常 / 5xx / 返回非 JSON / 解密失败）：
+   *      立刻把该线路权重置 -1（排序沉底，后续请求不再先撞它），
+   *      若它正是当前最优线路，则同时作废测速缓存 → 下一次请求重新全量测速。
+   *  · hard = false（可容忍的偶发错误）：连挂 2 次才作废缓存。
+   */
+  _noteLineFail(idx, hard) {
     if (idx < 0) return;
     const n = this._num(this._lineFails[idx], 0) + 1;
     this._lineFails[idx] = n;
-    if (idx === this._lineBest && n >= 2) {
-      this._lineFails[idx] = 0;
+
+    if (!hard) {
+      if (idx === this._lineBest && n >= 2) {
+        this._lineFails[idx] = 0;
+        this._probeUntil = 0;
+      }
+      return;
+    }
+
+    this._lineMs[idx] = -1;
+    if (idx === this._lineBest) {
+      this._lineBest = -1;
       this._probeUntil = 0;
     }
   }
@@ -1113,12 +1390,17 @@ class JmcomicSource extends ComicSource {
     return this._s(Convert.hexEncode(Convert.md5(Convert.encodeUtf8(this._s(s))))).toLowerCase();
   }
 
-  /** 请求头：APP 协议两个 token 头 + webview 原点 */
+  /**
+   * 请求头：APP 协议两个 token 头 + webview 原点。
+   * accept 明确声明 JSON 预期（不是 * / *）：部分反代看到纯通配 Accept 会回网页；
+   * 但真被风控的节点会无视 Accept 直接吐 CF 验证页，那种只能换域。
+   * 注意 X-Requested-With 必须保留 —— 站点靠它切换「加密 JSON / 网页 HTML」。
+   */
   _tokenHeaders(time) {
     const token = this._md5Hex(String(time) + JM_APP_TOKEN_SALT);
     return {
       "user-agent": JM_UA,
-      accept: "*/*",
+      accept: "application/json, text/plain, */*",
       "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8",
       origin: "https://localhost",
       referer: "https://localhost/",
@@ -1129,7 +1411,10 @@ class JmcomicSource extends ComicSource {
     };
   }
 
-  /** 是否需要换线路（网络错误 / 5xx） */
+  /**
+   * 是否需要换线路：网络异常（status 0）/ 5xx。
+   * 3xx 不在这里判死 —— 宿主通常已自动跟随，真返回跳转页时会落到「非 JSON」分支。
+   */
   _lineDead(status) {
     if (!status) return true;
     return status >= 500;
@@ -1159,11 +1444,79 @@ class JmcomicSource extends ComicSource {
     }
     const body = plain.slice(start, end + 1);
     if (!body) throw new Error("解密结果不是 JSON");
-    return JSON.parse(body);
+    try {
+      return JSON.parse(body);
+    } catch (e) {
+      // 解出乱码：通常是密钥口径不符（APP 版本号 / 包名被服务端收紧），而非「返回了网页」
+      throw new Error("解密后内容不是 JSON（密钥口径可能已变更）");
+    }
+  }
+
+  /** 各线路本轮失败原因压成一行（测速全灭时写日志用） */
+  _whyLines(lines) {
+    const list = lines && typeof lines.length === "number" ? lines : [];
+    const shown = list.length > 6 ? 6 : list.length;
+    const rows = [];
+    for (let i = 0; i < shown; i++) {
+      rows.push((this._s(list[i].name) || this._s(list[i].host)) + "=" + (this._s(this._lineWhy[i]) || "未知"));
+    }
+    if (list.length > shown) rows.push("另 " + (list.length - shown) + " 条略");
+    return rows.join("；");
   }
 
   /**
-   * 统一请求：自带 token 头、线路回退、解密、错误码归一。
+   * 汇总报错：逐条列出「线路 + 失败原因」，让「返回网页 / 拦截页 / 超时 / 解密失败」
+   * 在一行里就能区分开（最多 6 条，其余折叠，避免弹窗过长）。
+   */
+  _failMsg(path, fails) {
+    const list = fails && typeof fails.length === "number" ? fails : [];
+    const shown = list.length > 6 ? 6 : list.length;
+    const rows = [];
+    for (let i = 0; i < shown; i++) {
+      const f = list[i] || {};
+      const line = f.line || {};
+      const name = this._s(line.name) || this._s(line.host) || "线路";
+      rows.push(name + "：" + (this._s(f.why) || "未知"));
+    }
+
+    let msg = "禁漫天堂：所有线路均不可用（" + this._s(path) + "，已尝试 " + list.length + " 条）";
+    msg += rows.length ? "：" + rows.join("；") : "。";
+    if (list.length > shown) msg += "；另 " + (list.length - shown) + " 条略。";
+    else msg += "。";
+
+    const base = this._customBase();
+    if (base) {
+      msg += "当前在用自定义入口 " + base + "，请确认该地址可访问、是否需要代理或路径前缀；";
+    }
+    msg += "下次请求会自动重新全量测速选线。";
+
+    // 附加建议按「失败类型」给，避免全是超时的时候还在提示「网页/拦截页」
+    let htmlish = false;
+    let netish = false;
+    for (let i = 0; i < list.length; i++) {
+      const w = this._s((list[i] || {}).why);
+      if (w.indexOf("HTML 网页") >= 0 || w.indexOf("拦截/验证页") >= 0 || w.indexOf("空响应") >= 0) htmlish = true;
+      if (w.indexOf("网络异常") >= 0 || w.indexOf("超时") >= 0) netish = true;
+    }
+    if (htmlish) {
+      msg +=
+        "报「返回 HTML 网页 / 拦截页 / 空响应」的线路说明该域只提供网页、不接受 APP 接口头，" +
+        "请改用镜像域，或在设置里把自定义入口指向可用镜像。";
+    } else if (netish) {
+      msg += "若全部为网络异常/超时，请先确认本机网络与代理能否到达该站。";
+    }
+    return msg;
+  }
+
+  /**
+   * 统一请求：自带 token 头、线路回退、响应体检、解密、错误码归一。
+   *
+   * 容错约定（本版重点）：
+   *   · HTTP 200 但响应体不是 JSON（网页 / Cloudflare 盾 / 人机验证 / 空响应 / 半截 JSON）
+   *     → 记一条可读诊断，把该线路降权 + 清缓存，立刻换下一条，不在同一条上反复报错；
+   *   · 解密失败 → 同样换线（与「返回网页」分开标注，便于判断是域名问题还是密钥口径问题）；
+   *   · 401 / 403 → 账号态问题，直接抛可读错误，不换线空转；
+   *   · 全部线路失败 → 汇总每条线路的原因，并清空线路标记，下次请求强制重新全量测速。
    * @returns {Promise<object|Array>} 解密后的 JSON
    */
   async _api(path) {
@@ -1175,7 +1528,8 @@ class JmcomicSource extends ComicSource {
 
     const lines = this._allLines();
     const order = this._lineOrder();
-    let lastMsg = "";
+    // 本轮各线路的失败原因（最后汇总），不再只留「最后一条」的模糊错误
+    const fails = [];
 
     for (let n = 0; n < order.length; n++) {
       const idx = order[n];
@@ -1189,33 +1543,37 @@ class JmcomicSource extends ComicSource {
       try {
         res = await Network.get(line.host + p, headers);
       } catch (e) {
-        lastMsg = line.name + " " + (this._s(e && e.message) || "网络异常");
-        this._noteLineFail(idx);
+        const why = "网络异常/超时（" + (this._s(e && e.message) || "无响应") + "）";
+        fails.push({ line: line, why: why });
+        this._noteLineFail(idx, true);
         continue;
       }
 
       const status = res && typeof res.status === "number" ? res.status : 0;
       if (this._lineDead(status)) {
-        lastMsg = line.name + " HTTP " + status;
-        this._noteLineFail(idx);
+        const why = status
+          ? "HTTP " + status + (status >= 500 ? "（服务端错误）" : "")
+          : "无 HTTP 状态（连接被拦截）";
+        fails.push({ line: line, why: why });
+        this._noteLineFail(idx, true);
         continue;
       }
 
-      const text = this._s(res && res.body).trim();
-      let env = null;
-      try {
-        env = JSON.parse(text);
-      } catch (e) {
-        env = null;
-      }
-      if (!env || typeof env !== "object") {
-        lastMsg = line.name + " 响应不是 JSON（HTTP " + status + "）";
-        this._noteLineFail(idx);
-        continue;
-      }
+      const text = this._s(res && res.body);
+      // ① 先做轻量预处理 + 形态校验，只有确认是 JSON 才 parse
+      const seen = this._readEnv(text);
 
-      // 401 / 403：账号态问题（不是线路问题），直接抛可读错误，不再换线空转
+      // ② 401 / 403：多数是账号态问题（不是线路问题），直接抛可读错误，不换线空转；
+      //    但「403 + 拦截页」是被风控挡了，属线路问题，要换线
       if (status === 401 || status === 403) {
+        if (!seen.ok && (seen.kind === "wall" || seen.kind === "html")) {
+          const why = "HTTP " + status + " 且" + seen.why + "（疑似风控拦截）";
+          fails.push({ line: line, why: why });
+          this._diag(line, "GET", p, status, text, why);
+          this._noteLineFail(idx, true);
+          continue;
+        }
+        const env = seen.env;
         const msg =
           this._clean(this._field(env, "errorMsg")) ||
           this._clean(this._field(env, "msg")) ||
@@ -1235,10 +1593,28 @@ class JmcomicSource extends ComicSource {
         );
       }
 
+      // ③ 200 但给的不是接口 JSON（网页 / 拦截页 / 空响应 / 半截 JSON）
+      if (!seen.ok) {
+        const why = seen.why;
+        fails.push({ line: line, why: why });
+        this._diag(line, "GET", p, status, text, why);
+        this._noteLineFail(idx, true);
+        continue;
+      }
+
+      const env = seen.env;
       const raw = this._s(this._field(env, "data"));
       if (!raw) {
-        lastMsg = line.name + " 响应里没有 data 字段";
-        this._noteLineFail(idx);
+        // 信封里若有 errorMsg，说明是业务报错（作品不存在 / 权限不足），不该靠换线解决
+        const biz =
+          this._clean(this._field(env, "errorMsg")) ||
+          this._clean(this._field(env, "msg")) ||
+          this._clean(this._field(env, "error"));
+        if (biz) throw new Error("禁漫天堂：" + biz);
+        const why = "响应缺少 data 字段（接口口径不符）";
+        fails.push({ line: line, why: why });
+        this._diag(line, "GET", p, status, text, why);
+        this._noteLineFail(idx, true);
         continue;
       }
 
@@ -1246,20 +1622,23 @@ class JmcomicSource extends ComicSource {
       try {
         data = this._decrypt(raw, time);
       } catch (e) {
-        // 解密失败常见于「这条线路返回的是 HTML 而非接口 JSON」
-        lastMsg = line.name + " 解密失败（" + (this._s(e && e.message) || "未知") + "）";
-        this._noteLineFail(idx);
+        const why = "密文解密失败（" + (this._s(e && e.message) || "未知") + "）";
+        fails.push({ line: line, why: why });
+        this._diag(line, "GET", p, status, "", why);
+        this._noteLineFail(idx, true);
         continue;
       }
       if (data === null || data === undefined) {
-        lastMsg = line.name + " 解密结果为空";
-        this._noteLineFail(idx);
+        const why = "解密结果为空";
+        fails.push({ line: line, why: why });
+        this._noteLineFail(idx, true);
         continue;
       }
 
       this._lastHost = line.host;
       this._lineFails[idx] = 0;
       this._failStreak = 0;
+      this._lineWhy[idx] = "";
       // 实测能跑通的线路就是当前最优：晋升为首选并记忆，避免每次都先撞一次墙
       if (idx !== this._lineBest) {
         this._lineBest = idx;
@@ -1268,23 +1647,15 @@ class JmcomicSource extends ComicSource {
       return data;
     }
 
-    // 整轮全部失败：连续两次即作废测速缓存，下一次请求重新测速选线
+    // 整轮全挂：清空所有线路标记（含失效的权重缓存），下一次请求强制重新全量测速，
+    // 不会死锁在「上一次的好线路」上反复撞墙。
     this._failStreak = this._num(this._failStreak, 0) + 1;
-    if (this._failStreak >= 2) {
-      this._failStreak = 0;
-      this._probeUntil = 0;
-    }
+    this._probeUntil = 0;
+    this._lineMs = [];
+    this._lineFails = [];
+    this._lineBest = -1;
 
-    const base = this._customBase();
-    throw new Error(
-      "禁漫天堂：所有线路均不可用（最后错误：" +
-        (lastMsg || "未知") +
-        "）。" +
-        (base
-          ? "当前在用自定义入口 " + base + "，请确认该地址可访问、是否需要代理或路径前缀；"
-          : "下次请求会自动重新测速选线；") +
-        "若全部线路都「解密失败」，通常是该域只返回网页 HTML，请把设置里的自定义入口指到可用的镜像域。"
-    );
+    throw new Error(this._failMsg(p, fails));
   }
 
   /** 取对象型响应 */
@@ -1295,7 +1666,7 @@ class JmcomicSource extends ComicSource {
     return obj;
   }
 
-  /** POST 表单（仅登录使用） */
+  /** POST 表单（仅登录使用）：与 GET 相同的响应体检与线路降权口径 */
   async _apiPost(path, body) {
     const p = this._s(path);
     if (!p) throw new Error("禁漫天堂：接口路径为空");
@@ -1303,7 +1674,7 @@ class JmcomicSource extends ComicSource {
     await this._ensureLine(false);
     const lines = this._allLines();
     const order = this._lineOrder();
-    let lastMsg = "";
+    const fails = [];
 
     for (let n = 0; n < order.length; n++) {
       const idx = order[n];
@@ -1316,33 +1687,36 @@ class JmcomicSource extends ComicSource {
       try {
         res = await Network.post(line.host + p, headers, this._s(body));
       } catch (e) {
-        lastMsg = line.name + " " + (this._s(e && e.message) || "网络异常");
-        this._noteLineFail(idx);
+        const why = "网络异常/超时（" + (this._s(e && e.message) || "无响应") + "）";
+        fails.push({ line: line, why: why });
+        this._noteLineFail(idx, true);
         continue;
       }
 
       const status = res && typeof res.status === "number" ? res.status : 0;
       if (this._lineDead(status)) {
-        lastMsg = line.name + " HTTP " + status;
-        this._noteLineFail(idx);
+        const why = status
+          ? "HTTP " + status + (status >= 500 ? "（服务端错误）" : "")
+          : "无 HTTP 状态（连接被拦截）";
+        fails.push({ line: line, why: why });
+        this._noteLineFail(idx, true);
         continue;
       }
 
-      let env = null;
-      try {
-        env = JSON.parse(this._s(res && res.body).trim());
-      } catch (e) {
-        env = null;
-      }
-      if (!env || typeof env !== "object") {
-        lastMsg = line.name + " 响应不是 JSON（HTTP " + status + "）";
-        this._noteLineFail(idx);
+      const text = this._s(res && res.body);
+      const seen = this._readEnv(text);
+      if (!seen.ok) {
+        const why = seen.why;
+        fails.push({ line: line, why: why });
+        this._diag(line, "POST", p, status, text, why);
+        this._noteLineFail(idx, true);
         continue;
       }
 
+      const env = seen.env;
       const raw = this._s(this._field(env, "data"));
       if (!raw) {
-        // 登录失败通常没有 data，而是 errorMsg / msg
+        // 登录失败通常没有 data，而是 errorMsg / msg —— 属业务报错，不换线
         const msg =
           this._clean(this._field(env, "errorMsg")) ||
           this._clean(this._field(env, "msg")) ||
@@ -1354,15 +1728,18 @@ class JmcomicSource extends ComicSource {
         const data = this._decrypt(raw, time);
         this._lastHost = line.host;
         this._lineFails[idx] = 0;
+        this._lineWhy[idx] = "";
         return data;
       } catch (e) {
-        lastMsg = line.name + " 解密失败（" + (this._s(e && e.message) || "未知") + "）";
-        this._noteLineFail(idx);
+        const why = "密文解密失败（" + (this._s(e && e.message) || "未知") + "）";
+        fails.push({ line: line, why: why });
+        this._diag(line, "POST", p, status, "", why);
+        this._noteLineFail(idx, true);
         continue;
       }
     }
 
-    throw new Error("禁漫天堂：登录请求全部线路失败（最后错误：" + (lastMsg || "未知") + "）");
+    throw new Error("禁漫天堂：登录请求全部线路失败。" + this._failMsg(p, fails));
   }
 
   /* ================================================================
