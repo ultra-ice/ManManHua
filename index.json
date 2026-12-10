@@ -4,8 +4,8 @@
     "key": "guazimanhua",
     "fileName": "sources/guazimanhua.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/guazimanhua.js",
-    "version": "1.1.1",
-    "description": "瓜子漫画（guazimanhua.com）在线漫画源：支持最近更新、排行榜、分类筛选、搜索、详情与章节阅读。"
+    "version": "1.0.0",
+    "description": "瓜子漫画（guazimanhua.com）在线漫画源：最近更新、人气榜、新作榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
     "name": "图库漫画",
@@ -13,15 +13,15 @@
     "fileName": "sources/tuku.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/tuku.js",
     "version": "1.0.0",
-    "description": "图库漫画（tuku.cc）在线漫画源：支持最近更新、人气榜、新作榜、分类筛选、搜索、详情与章节阅读。"
+    "description": "图库漫画（tuku.cc）在线漫画源：最近更新、人气榜、新作榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
     "name": "漫本",
     "key": "manben",
     "fileName": "sources/manben.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/manben.js",
-    "version": "1.0.1",
-    "description": "漫本（manben.com）在线漫画源：支持最近更新、人气榜、评分榜、分类筛选、搜索、详情与章节阅读。"
+    "version": "1.0.0",
+    "description": "漫本（manben.com）在线漫画源：最近更新、人气榜、评分榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
     "name": "漫客栈",
@@ -29,14 +29,14 @@
     "fileName": "sources/mkzhan.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mkzhan.js",
     "version": "1.0.0",
-    "description": "漫客栈（mkzhan.com）在线漫画源：支持最近更新、人气榜、新作榜、分类筛选、搜索、详情与章节阅读。"
+    "description": "漫客栈（mkzhan.com）在线漫画源：最近更新、人气榜、新作榜，支持分类筛选、搜索、详情与章节阅读。"
   },
   {
     "name": "哔咔漫画",
     "key": "pica",
     "fileName": "sources/pica.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/pica.js",
-    "version": "1.0.5",
-    "description": "哔咔漫画（bikawebapp.com）在线漫画源：PicaWeb 网页版接口，支持最近更新、浏览榜、最多喜欢、分类筛选、搜索、详情与章节阅读；支持自定义接口地址与线路偏好、多线路并发测速选优 + 最快线路缓存 + 自动回退，需登录账号。"
+    "version": "1.0.0",
+    "description": "哔咔漫画（bikawebapp.com）在线漫画源：PicaWeb 网页版接口，最近更新、浏览榜、最多喜欢，支持多线路自动切换与自定义接口地址、分类筛选、搜索、详情与章节阅读，需登录账号。"
   }
 ]

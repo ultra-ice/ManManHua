@@ -108,7 +108,7 @@ class TukuSource extends ComicSource {
   key = "tuku";
   version = "1.0.0";
   minAppVersion = "1.16.0";
-  url = "https://cdn.jsdelivr.net/gh/ultra-ice/ManManHua@main/sources/tuku.js";
+  url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/tuku.js";
 
   baseUrl = TK_BASE;
 

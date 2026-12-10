@@ -20,10 +20,9 @@
  * 【标注「待实测」的位置】需要真机 / 有效账号才能确认，见各函数内注释。
  *
  * 【变更记录】
- *  v1.1.1（本次）仅调整 explore：移除「首页精选」「分类精选」，其余栏目标题统一为
- *         「瓜子漫画·<栏目名>」；新增「瓜子漫画·收藏榜」（/top.php?type=fav，实测
- *         首条与默认人气榜不同）。解析 / 搜索 / 分类 / 详情 / 章节 / 图片 / 账号逻辑未改。
- *  v1.1.0 基于线上 HTML 全量实测重写首版。
+ *  v1.0.0 统一规范：版本号归一为 1.0.0；url 改为 raw.githubusercontent；
+ *         explore 收敛为 3 栏（最近更新 / 人气榜 / 新作榜），标题统一「瓜子漫画·」前缀；
+ *         解析 / 搜索 / 分类 / 详情 / 章节 / 图片 / 账号逻辑未改。
  * ==================================================================
  */
 
@@ -34,9 +33,9 @@ const GZ_UA =
 class GuazimanhuaSource extends ComicSource {
   name = "瓜子漫画";
   key = "guazimanhua";
-  version = "1.1.1";
+  version = "1.0.0";
   minAppVersion = "1.10.0";
-  url = "https://cdn.jsdelivr.net/gh/ultra-ice/ManManHua@main/sources/guazimanhua.js";
+  url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/guazimanhua.js";
 
   /* ================================================================
    * 站点常量
@@ -536,21 +535,6 @@ class GuazimanhuaSource extends ComicSource {
       type: "multiPageComicList",
       load: async () => {
         const html = await this._get("/top.php?type=new");
-        const doc = new HtmlDocument(html);
-        try {
-          const comics = this._collect(doc.querySelectorAll("article.table-row"), (n) => this._parseRankRow(n));
-          return { comics: comics, maxPage: 1 };
-        } finally {
-          doc.dispose();
-        }
-      }
-    },
-    {
-      // 收藏榜：/top.php?type=fav（实测内容与默认人气榜不同）
-      title: "瓜子漫画·收藏榜",
-      type: "multiPageComicList",
-      load: async () => {
-        const html = await this._get("/top.php?type=fav");
         const doc = new HtmlDocument(html);
         try {
           const comics = this._collect(doc.querySelectorAll("article.table-row"), (n) => this._parseRankRow(n));

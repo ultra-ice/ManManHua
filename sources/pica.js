@@ -5,26 +5,25 @@
  *       https://manhuabika.com/  （同名镜像，实测 502 / 不可达，仅作备用）
  * 解析方式：2026-12 线上实测（curl 抓入口 + 反查前端 bundle + 复现签名算法 + 逐接口探测）
  *
- * 标识：key = "pica"，脚本文件 sources/pica.js，类名 PicaSource。
- *   v1.0.1：把原先的 bika 标识（key / 文件名 / 类名 / 常量前缀 / cookie 键）统一为 pica。
- *   v1.0.2：修复签名漏掉 query 导致带参接口（/comics?s=dd、leaderboard、eps 等）
- *           一律被服务端降级为「200 + 无 data」的问题；token 增加进程级内存副本，
- *           跨实例/跨请求稳定注入 authorization；已登录时的空 data 改为换线路重试，
- *           并区分「未登录」与「已登录但受限」两种提示。
- *   v1.0.3：浏览榜 /comics/leaderboard 在部分线路对有效 token 也回 401（同一 token
- *           访问 /comics、详情、章节均正常），改为 soft401 处理：按参数与前端完全一致
- *           （tt/ct，不再带 page）→ 逐线路重试 → 仍被拒则降级为「最多观看」，
- *           不再整栏抛 Login expired。
- *   v1.0.4：加入「多候选线路并发测速 + 最快线路缓存」：首次请求 / 缓存过期 / 连续失败时
- *           并发探测各线路 /status.json（2.5s 超时），按「可达 + 响应耗时」加权排序，
- *           首选耗时最短者；最优线路 id 落 cookie(pica_line) + 进程内存，跨会话复用；
- *           测速全部失败时退回原顺序回退，不阻塞任何请求。
- *   v1.0.5：① 新增源设置 `apiBase`（自定义接口地址，留空=自动测速选线）、`apiLine`
- *           （内置线路偏好）、`imgReferer`（图床防盗链兼容）；自定义地址做规范化清洗
- *           （补协议、去尾斜杠、主站/picaapi 前缀纠正、误粘接口路径剔除、去重去重探测）。
- *           ② 图片：`onImageLoad` / `onThumbnailLoad` 共用 `_imgHeaders()`，官方图床
- *           按 no-referrer 只发 UA（避免跨站 Referer 被 403），自定义图床才补 Referer；
- *           `_imgUrl` 统一做协议升级、域名改写与斜杠折叠，杜绝 `//` 与 `/static` 重复。
+ * 标识：key = "pica"，脚本文件 sources/pica.js，类名 PicaSource，版本 1.0.0（统一规范）。
+ *
+ * 【能力清单】
+ *  · 纯 JSON 接口源，不使用 HtmlDocument，全部数据走 /comics 系列接口；
+ *  · 签名：8 个签名头 + HMAC-SHA256（原文含 query），缺 Convert.hmacString 会显式报错；
+ *  · 登录：POST /auth/sign-in，token 存 cookie + 内存，跨请求稳定注入 authorization；
+ *  · 线路：内置 6 条分流域名 + 官方直连，并发测速（/status.json，2.5s 超时）选最快，
+ *    最优线路 id 缓存到 cookie 与内存；失败自动换线，全失败退回原顺序；
+ *  · 设置：apiBase（自定义接口地址，留空=自动测速）、apiLine（线路偏好）、
+ *    imgReferer（图床是否附 Referer）；
+ *  · 图片：onImageLoad / onThumbnailLoad 共用一套请求头，官方图床按 no-referrer
+ *    只发 UA，自定义图床补 Referer。
+ *
+ * 【历史修复要点（保留备查）】
+ *  · 标识从 bika 统一为 pica（key / 文件名 / 类名 / 常量前缀 / cookie 键）；
+ *  · 签名必须覆盖完整 path+query：截掉 query 会让带参接口一律降级成「200 + 无 data」；
+ *  · 浏览榜 /comics/leaderboard 只传 tt/ct（不带 page），401 按 soft401 逐线路重试，
+ *    全被拒则降级为「最多观看」而不是整栏抛 Login expired；
+ *  · token 除 cookie 外另存进程级副本，跨实例/跨请求都能带上 authorization。
  *
  * 【一、站点形态：纯 SPA，无 HTML 可解析】
  *  入口页只有 3.7 KB 的挂载壳（<div id="root"> + boot-guardian），
@@ -277,7 +276,7 @@ class PicaSource extends ComicSource {
 
   key = "pica";
 
-  version = "1.0.5";
+  version = "1.0.0";
 
   minAppVersion = "1.16.0";
 
@@ -364,14 +363,6 @@ class PicaSource extends ComicSource {
 
   /** 有效线路表的构建指纹（自定义规范化地址 + 线路偏好） */
   _linesKey = "";
-
-  /** 自定义地址规范化结果缓存（原始串 → 规范化串） */
-  _normCacheRaw = null;
-
-  _normCacheVal = "";
-
-  /** 用户指定线路的「暂时跳过」截止时间（连挂 2 次后 60s 内不优先它） */
-  _prefSkipUntil = 0;
 
   /** nonce 计数器 */
   _seq = 1;
@@ -580,28 +571,18 @@ class PicaSource extends ComicSource {
 
   /** 用户填写的自定义接口地址（已规范化；留空返回 ""） */
   _customBase() {
-    const raw = this._s(this._setting("apiBase", "")).trim();
-    if (!raw) {
-      this._normCacheRaw = "";
-      this._normCacheVal = "";
-      return "";
-    }
-    if (this._normCacheRaw === raw) return this._normCacheVal;
-    const v = this._normBase(raw);
-    this._normCacheRaw = raw;
-    this._normCacheVal = v;
-    return v;
+    return this._normBase(this._setting("apiBase", ""));
   }
 
   /**
-   * 接口地址规范化。容忍用户的常见填法：
-   *   `picaapi.part26.art`            → https://picaapi.part26.art
-   *   `part26.click`                  → https://picaapi.part26.click（自动补 picaapi. 前缀）
-   *   `https://picaapi.part26.art/`   → 去掉末尾斜杠
-   *   `https://bikawebapp.com/`       → https://picaapi.picacomic.com（主站域名纠正）
-   *   `//picaapi.part26.art`          → https://picaapi.part26.art
-   *   `…/comics`、`…/status.json`     → 剔除误粘的接口路径
-   * 完全无法识别时返回 ""（视为未填写，走内置线路）。
+   * 接口地址规范化（只做基础合法性与斜杠清洗，不改写用户填写的路径前缀）：
+   *   `picaapi.part26.art`          → https://picaapi.part26.art
+   *   `part26.click`                → https://picaapi.part26.click（自动补 picaapi. 前缀）
+   *   `https://picaapi.part26.art/` → 去掉末尾斜杠
+   *   `https://bikawebapp.com/`     → https://picaapi.picacomic.com（主站域名纠正）
+   *   `//picaapi.part26.art`        → https://picaapi.part26.art
+   *   `https://myproxy.com/pica/`   → https://myproxy.com/pica（保留反代路径）
+   * 无法识别（空 / 无点无端口）时返回 ""，视为未填写，走内置线路。
    */
   _normBase(raw) {
     let s = this._s(raw).trim();
@@ -635,7 +616,7 @@ class PicaSource extends ComicSource {
     if (!host) return "";
 
     if (PICA_WEB_HOSTS.indexOf(host) >= 0) {
-      // 粘的是网页版入口 → 换成官方接口域名，路径一律丢弃
+      // 粘的是网页版入口 → 换成官方接口域名
       host = "picaapi.picacomic.com";
       tail = "";
     } else {
@@ -652,35 +633,15 @@ class PicaSource extends ComicSource {
       }
     }
 
-    // 域名合法性兜底：至少要有「.」或端口，或就是 localhost
+    // 域名合法性：至少要有「.」或端口，或就是 localhost
     if (host.indexOf(".") < 0 && host.indexOf(":") < 0 && host !== "localhost") return "";
     if (!/^[a-z0-9._\-:\[\]]+$/.test(host)) return "";
 
-    // 路径清洗：折叠多斜杠、去尾斜杠、剔除误粘的接口路径
+    // 斜杠清洗：折叠重复斜杠 + 去尾斜杠（保留路径前缀本身）
     tail = this._s(tail).replace(/\/{2,}/g, "/");
-    while (tail.length > 1 && tail.charAt(tail.length - 1) === "/") {
+    while (tail.length > 0 && tail.charAt(tail.length - 1) === "/") {
       tail = tail.slice(0, -1);
     }
-    const drop = ["/status.json", "/comics/leaderboard", "/comics", "/auth/sign-in"];
-    let guard = 0;
-    let changed = true;
-    while (changed && guard < 4) {
-      changed = false;
-      guard++;
-      const lowTail = tail.toLowerCase();
-      for (let i = 0; i < drop.length; i++) {
-        const d = drop[i];
-        if (lowTail.length >= d.length && lowTail.slice(-d.length) === d) {
-          tail = tail.slice(0, tail.length - d.length);
-          while (tail.length > 0 && tail.charAt(tail.length - 1) === "/") {
-            tail = tail.slice(0, -1);
-          }
-          changed = true;
-          break;
-        }
-      }
-    }
-    if (tail === "/") tail = "";
 
     return scheme + "://" + host + tail;
   }
@@ -723,34 +684,23 @@ class PicaSource extends ComicSource {
     this._lineFails = [];
     this._probeAt = 0;
     this._probeOK = false;
-    this._prefSkipUntil = 0;
     return uniq;
   }
 
   /** 首选线路下标：自定义地址固定第一；否则取线路偏好；都没有 → -1（纯测速） */
   _preferIdx() {
     const list = this._allLines();
-    let idx = -1;
-    if (this._customBase()) {
-      idx = 0;
-    } else {
-      const pref = this._prefLineId();
-      if (pref) {
-        for (let i = 0; i < list.length; i++) {
-          if (list[i].id === pref) {
-            idx = i;
-            break;
-          }
-        }
-      }
+    if (this._customBase()) return 0;
+    const pref = this._prefLineId();
+    if (!pref) return -1;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === pref) return i;
     }
-    // 用户指定的线路连续两次硬失败 → 60s 内先不挡在前面，交给候选线路兜底
-    if (idx >= 0 && new Date().getTime() < this._num(this._prefSkipUntil, 0)) return -1;
-    return idx;
+    return -1;
   }
 
   /* ================================================================
-   * 线路测速选优（v1.0.4）
+   * 线路测速选优
    * —— 目标：首次请求 / 缓存过期 / 连续失败时，用最短的等待选出最快线路，
    *    之后所有接口（列表、搜索、详情、章节、看图分页）都从该线路起跑。
    * ================================================================ */
@@ -1060,21 +1010,12 @@ class PicaSource extends ComicSource {
   }
 
   /**
-   * 记录一次线路硬失败。
-   *  · 测速首选线路连挂 2 次 → 作废测速缓存，下次请求重测；
-   *  · 用户指定线路（自定义地址 / 固定线路）连挂 2 次 → 60s 内先跳过它，避免每次白撞。
+   * 记录一次线路硬失败：测速首选线路连挂 2 次即作废测速缓存，下次请求重新测速。
    */
   _noteLineFail(idx) {
     if (idx < 0) return;
     const n = this._num(this._lineFails[idx], 0) + 1;
     this._lineFails[idx] = n;
-    if (idx === this._preferIdx() && n >= 2) {
-      this._lineFails[idx] = 0;
-      this._prefSkipUntil = new Date().getTime() + PICA_PROBE_RETRY;
-      this._probeAt = 0;
-      this._probeOK = false;
-      return;
-    }
     if (idx === this._lineBest && n >= 2) {
       this._lineFails[idx] = 0;
       this._probeAt = 0;
@@ -1226,8 +1167,6 @@ class PicaSource extends ComicSource {
       this._lastStatus = status;
       this._failStreak = 0;
       this._lineFails[idx] = 0;
-      // 用户指定线路恢复正常 → 解除「暂不优先」
-      if (line.id === "custom" || line.id === this._prefLineId()) this._prefSkipUntil = 0;
       // 实测能跑通的线路就是当前最优：晋升为首选并落盘，
       // 这样即使测速把某条线路排在前面、实际请求却被它挡下，也不会每次都先撞一次墙。
       if (idx !== this._lineBest) {

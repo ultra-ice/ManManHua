@@ -60,9 +60,9 @@
  *    故未暴露该筛选项；站点后续若修复可再加。
  *  - 地区「欧美」（tarea=52）实测返回 0 条，故未放进筛选项。
  *
- * 【v1.0.1 修复记录】
+ * 【章节 ID 修复记录】
  *  - 修复「打开章节报 缺少章节 ID」：宿主章节图片方法签名是
- *    `loadEp(comicId, epId)`（comicId 在前，epId 在后），v1.0.0 误写成
+ *    `loadEp(comicId, epId)`（comicId 在前，epId 在后），早期误写成
  *    `loadEp(epId)`，于是漫画 slug（如 mh-yaoshenji）被当成章节 ID，
  *    数字提取失败 → 直接抛错。
  *  - 章节 ID 的提取规则在 loadInfo 与 loadEp 中统一为 `_chapterId()`
@@ -136,7 +136,7 @@ class ManbenSource extends ComicSource {
 
   key = "manben";
 
-  version = "1.0.1";
+  version = "1.0.0";
 
   minAppVersion = "1.16.0";
 
