@@ -1,9 +1,18 @@
 [
   {
     "name": "瓜子漫画",
-    "version": "1.0.0",
     "key": "guazimanhua",
-    "fileName": "guazimanhua.js",
-    "url": "https://cdn.jsdelivr.net/gh/ultra-ice/ManManHua@main/sources/guazimanhua.js"
+    "fileName": "sources/guazimanhua.js",
+    "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/guazimanhua.js",
+    "version": "1.1.1",
+    "description": "瓜子漫画（guazimanhua.com）在线漫画源：支持最近更新、排行榜、分类筛选、搜索、详情与章节阅读。"
+  },
+  {
+    "name": "图库漫画",
+    "key": "tuku",
+    "fileName": "sources/tuku.js",
+    "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/tuku.js",
+    "version": "1.0.0",
+    "description": "图库漫画（tuku.cc）在线漫画源：支持最近更新、人气榜、新作榜、分类筛选、搜索、详情与章节阅读。"
   }
 ]
