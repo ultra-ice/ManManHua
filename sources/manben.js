@@ -59,6 +59,15 @@
  *  - /mh-list/ 的「字母索引」参数 tnm 实测**无效**（传 a/b/z 结果完全相同），
  *    故未暴露该筛选项；站点后续若修复可再加。
  *  - 地区「欧美」（tarea=52）实测返回 0 条，故未放进筛选项。
+ *
+ * 【v1.0.1 修复记录】
+ *  - 修复「打开章节报 缺少章节 ID」：宿主章节图片方法签名是
+ *    `loadEp(comicId, epId)`（comicId 在前，epId 在后），v1.0.0 误写成
+ *    `loadEp(epId)`，于是漫画 slug（如 mh-yaoshenji）被当成章节 ID，
+ *    数字提取失败 → 直接抛错。
+ *  - 章节 ID 的提取规则在 loadInfo 与 loadEp 中统一为 `_chapterId()`
+ *    （只认站内 /m<数字>/ 路由），并新增 `_resolveEpArg()` 兼容旧签名；
+ *    同时支持 c_ 前缀的章节 key、纯数字、完整 URL 以及桥接传来的对象。
  * ==================================================================
  */
 
@@ -127,7 +136,7 @@ class ManbenSource extends ComicSource {
 
   key = "manben";
 
-  version = "1.0.0";
+  version = "1.0.1";
 
   minAppVersion = "1.16.0";
 
@@ -241,12 +250,90 @@ class ManbenSource extends ComicSource {
     return m && m[1] ? "mh-" + m[1] : "";
   }
 
-  /** /m426476/ 或 c_426476 → "426476" */
-  _epId(v) {
+  /** 安全读取桥接对象/Map 的字段（不存在或非字符串 → ""） */
+  _objField(obj, name) {
+    if (!obj || typeof obj !== "object") return "";
+    let v;
+    try {
+      v = obj[name];
+    } catch (e) {
+      v = undefined;
+    }
+    if (v === undefined || v === null) {
+      try {
+        if (typeof obj.get === "function") v = obj.get(name);
+      } catch (e) {
+        v = undefined;
+      }
+    }
+    return this._s(v);
+  }
+
+  /**
+   * 章节链接 → 章节 ID（唯一规则，loadInfo 与 loadEp 共用）
+   * 只认站内章节路由 /m<数字>/，因此 /mh-xxx/ 详情、/mh-list/ 列表
+   * 这类 slug 不会被误判成章节；返回纯数字字符串，无数字则 ""。
+   */
+  _chapterId(v) {
     const s = this._s(v).trim();
     if (!s) return "";
-    const m = s.match(/(\d+)/);
+    const m = s.match(/(?:^|\/)m(\d+)\/?(?:[?#].*)?$/);
     return m && m[1] ? m[1] : "";
+  }
+
+  /**
+   * 任意值 → 章节数字 ID
+   * 支持：c_426476（chapters 的 key）/ 426476 / /m426476/ / 完整 URL / 数字 /
+   * 桥接传来的对象（取 id、epId、key、url 字段）。
+   */
+  _epId(v) {
+    if (v === null || v === undefined) return "";
+    if (typeof v === "object") {
+      const fields = ["id", "epId", "key", "url", "link"];
+      for (let i = 0; i < fields.length; i++) {
+        const id = this._epId(this._objField(v, fields[i]));
+        if (id) return id;
+      }
+      return "";
+    }
+
+    const s = this._s(v).trim();
+    if (!s) return "";
+
+    // 1) chapters 的 key（c_ 前缀用于锁定顺序）
+    let m = s.match(/^c_(\d+)$/);
+    if (m && m[1]) return m[1];
+
+    // 2) 纯数字
+    if (/^\d+$/.test(s)) return s;
+
+    // 3) 站内章节路由 /m<数字>/
+    const route = this._chapterId(s);
+    if (route) return route;
+
+    // 4) 兜底：带参数的数字串（如 imageshow.ashx?cid=123）
+    m = s.match(/(?:^|[=?&_\-])(\d{2,})(?:[^\d]|$)/);
+    return m && m[1] ? m[1] : "";
+  }
+
+  /**
+   * 从 loadEp 的实参中定位章节 ID。
+   * 宿主签名固定为 loadEp(comicId, epId) —— 第二个参数才是章节 ID；
+   * 首个参数是漫画 ID（本站为 slug，如 mh-yaoshenji），绝不可当作章节。
+   * 这里仍保留旧签名 loadEp(epId) 的兼容分支：仅当首参呈「章节 ID 形态」
+   * （c_123 / 123 / /m123/）时才采用，避免把 slug 里的数字误当章节号。
+   */
+  _resolveEpArg(comicId, epId) {
+    const fromEp = this._epId(epId);
+    if (fromEp) return fromEp;
+
+    const raw = this._s(comicId).trim();
+    if (!raw) return "";
+
+    const m = raw.match(/^(?:c_)?(\d+)$/);
+    if (m && m[1]) return m[1];
+
+    return this._chapterId(raw);
   }
 
   /** 拼接非空片段 */
@@ -853,10 +940,26 @@ class ManbenSource extends ComicSource {
      *                              "PreloadImages":[...]}
      * 图片 URL = ImagePix + Images[i]
      * 一次请求给当前 2 页 + 下 2 页 Preload，故有 Preload 时步进 2，否则步进 1。
+     *
+     * 参数：宿主固定按 loadEp(comicId, epId) 调用 —— comicId 是详情页 slug
+     *       （mh-xxx），epId 才是章节 key（c_426476）。二者都必须走
+     *       _resolveEpArg 归一化，任一为空都不能直接当成章节 ID。
      */
-    loadEp: async (epId) => {
-      const cid = this._epId(epId);
-      if (!cid) throw new Error("漫本：缺少章节 ID");
+    loadEp: async (comicId, epId) => {
+      const cid = this._resolveEpArg(comicId, epId);
+      if (!cid) {
+        const rawEp = this._s(epId).trim();
+        const rawComic = this._s(comicId).trim();
+        // 无分章作品（chapters: null）宿主会传空 epId，按规范返回空图集而非报错
+        if (!rawEp && !rawComic) return { images: [] };
+        throw new Error(
+          "漫本：未识别到章节 ID（epId=" +
+            (rawEp || "空") +
+            "，comicId=" +
+            (rawComic || "空") +
+            "）"
+        );
+      }
 
       const images = [];
       const seen = {};
@@ -999,9 +1102,10 @@ class ManbenSource extends ComicSource {
       for (let i = 0; i < anchors.length; i++) {
         const a = anchors[i];
         const href = this._attr(a, "href");
-        const epId = this._epId(href);
+        // 与 loadEp 使用同一套规则：只认站内 /m<数字>/ 章节路由，
+        // 这样 /mh-xxx/ 详情、/mh-list/ 之类不会混进章节列表。
+        const epId = this._chapterId(href);
         if (!epId) continue;
-        if (!/^\/m\d+\/?$/.test(this._s(href).trim())) continue;
         if (seen[epId]) continue;
         seen[epId] = true;
         const name = this._text(a) || "第" + epId + "话";
