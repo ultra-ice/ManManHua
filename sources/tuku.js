@@ -24,6 +24,9 @@
  *  8. 站点无付费章节、无章节锁，阅读不需要登录；
  *  9. 登录为页面内浮层（无独立登录页，/login/ 返回 404），
  *     接口：POST /login.ashx，字段 name / password / code / remember，返回 JSON。
+ * 10. 更新日期「11月13号」在章节列表表头（div.text-13 内的 <span>）；
+ *     页面其它位置（推荐位卡片、章节名）也有带月份的文案，故 _findCnDate
+ *     先收敛到「信息区 / 章节区 / 表头」，再做「整段就是日期」的全文档兜底。
  * ==================================================================
  */
 
@@ -1079,14 +1082,54 @@ class TukuSource extends ComicSource {
   }
 
   /**
-   * 详情页只输出 "12月04号" 这种无年份日期。
+   * 详情页只输出 "12月04号" / "11月13号" 这种无年份日期。
    * 推断规则：月份大于当前月份 → 视为去年，否则本年。
+   *
+   * 实测（2026-12）日期有两处形态：
+   *   · 作品更新日期：章节列表头部 "<p class=flex …><span>最新</span><a>…</a>
+   *     <span class=f-left>11月13号</span></p>"（在 div.text-13 内）
+   *   · 推荐位卡片："<p class=card-item-chapter>12月04号 更新</p>"（不是 span，
+   *     但章节名里的 "2月的魔女" 这类文案会落在 span 上）
+   * 因此先把查询范围收敛到「信息区 / 章节区 / 章节表头」，再做一次
+   * 「整段就是日期」的全文档兜底，最后才退回原来的宽松匹配。
    */
   _findCnDate(doc) {
     if (!doc) return "";
+
+    // 顺序即优先级：章节表头（实测日期就在 div.text-13 里）→ 信息区 → 章节区
+    const scopes = [".text-13", ".manga-info-wrap", ".manga-chapter-wrap"];
+    for (let i = 0; i < scopes.length; i++) {
+      let boxes = null;
+      try {
+        boxes = doc.querySelectorAll(scopes[i]);
+      } catch (e) {
+        boxes = null;
+      }
+      if (!boxes || typeof boxes.length !== "number") continue;
+      for (let b = 0; b < boxes.length; b++) {
+        const hit = this._scanCnDate(boxes[b], true);
+        if (hit) return hit;
+      }
+    }
+
+    // 兜底 1：全文档只认「整段就是日期」的 span
+    const strict = this._scanCnDate(doc, true);
+    if (strict) return strict;
+
+    // 兜底 2：保留原有宽松匹配，防止站点改版把日期与其它文案塞进同一节点
+    return this._scanCnDate(doc, false);
+  }
+
+  /**
+   * 在 container 内的 <span> 里找中文日期。
+   * @param {boolean} strict true = 节点文本必须「整段就是日期」，否则允许前缀匹配
+   */
+  _scanCnDate(container, strict) {
+    if (!container) return "";
+
     let nodes = null;
     try {
-      nodes = doc.querySelectorAll("span");
+      nodes = container.querySelectorAll("span");
     } catch (e) {
       return "";
     }
@@ -1100,14 +1143,16 @@ class TukuSource extends ComicSource {
       const t = this._text(nodes[i]);
       if (!t) continue;
 
-      const full = t.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+      const full = t.match(
+        strict ? /^(\d{4})-(\d{1,2})-(\d{1,2})$/ : /(\d{4})-(\d{1,2})-(\d{1,2})/
+      );
       if (full) {
         const mm = full[2].length === 1 ? "0" + full[2] : full[2];
         const dd = full[3].length === 1 ? "0" + full[3] : full[3];
         return full[1] + "-" + mm + "-" + dd;
       }
 
-      const cn = t.match(/^(\d{1,2})月(\d{1,2})[号日]?/);
+      const cn = t.match(strict ? /^(\d{1,2})月(\d{1,2})[号日]?$/ : /^(\d{1,2})月(\d{1,2})[号日]?/);
       if (cn) {
         const m = parseInt(cn[1], 10);
         const d = parseInt(cn[2], 10);

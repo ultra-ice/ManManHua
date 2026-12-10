@@ -11,8 +11,9 @@
  *  · 纯 JSON 接口源，不使用 HtmlDocument，全部数据走 /comics 系列接口；
  *  · 签名：8 个签名头 + HMAC-SHA256（原文含 query），缺 Convert.hmacString 会显式报错；
  *  · 登录：POST /auth/sign-in，token 存 cookie + 内存，跨请求稳定注入 authorization；
- *  · 线路：内置 6 条分流域名 + 官方直连，并发测速（/status.json，2.5s 超时）选最快，
- *    最优线路 id 缓存到 cookie 与内存；失败自动换线，全失败退回原顺序；
+ *  · 线路：内置 6 条分流域名 + 官方直连，并发测速（/status.json，单条 2.5s 超时，
+ *    首条可用结果后再等 180ms 收口）选最快，最优线路 id 缓存到 cookie 与内存
+ *    （结果有效期 10 分钟，全部失败则 60 秒后重测）；失败自动换线，全失败退回原顺序；
  *  · 设置：apiBase（自定义接口地址，留空=自动测速）、apiLine（线路偏好）、
  *    imgReferer（图床是否附 Referer）；
  *  · 图片：onImageLoad / onThumbnailLoad 共用一套请求头，官方图床按 no-referrer
@@ -47,8 +48,9 @@
  *        `https://picaapi.picacomic.com/status.json` → 首测连接超时，复测返回 400/1001
  *        （该域对 accept 头校验更严，属正常现象）。
  *  本源实现「测速选优 + 线路池回退」：
- *    · 首次请求 / 缓存过期（10 分钟）/ 连续失败时，**并发**打各线路的 /status.json
- *      （2.5s 短超时），按「可达性 + 耗时」算权重，耗时最短且状态正常者设为首选线路；
+ *    · 首次请求 / 缓存过期（成功 10 分钟、全失败 60 秒）/ 连续失败时，**并发**打各线路的
+ *      /status.json（单条 2.5s 短超时，首条可用结果后再等 180ms 即收口，不等最慢那条），
+ *      按「可达性 + 耗时」算权重，耗时最短且状态正常者设为首选线路；
  *    · 首选线路 id 写入 cookie（pica_line）+ 进程内存，下次启动直接从此线路起跑；
  *    · 首选线路连续 2 次硬失败 → 立即作废测速缓存，下一次请求重新测速；
  *    · 测速全超时/全失败 → 完全退回原顺序回退机制，请求照常发出，不被测速阻塞。
@@ -331,9 +333,6 @@ class PicaSource extends ComicSource {
   /* 运行期状态（同一次会话内复用） */
   _tokenCache = "";
 
-  /** 上次成功的线路下标；下次请求从它开始，减少失败重试 */
-  _lineIdx = 0;
-
   /** 测速得出的最优线路下标（-1 = 尚未测出，此时按 _lineMs / 原顺序走） */
   _lineBest = -1;
 
@@ -343,11 +342,12 @@ class PicaSource extends ComicSource {
   /** 各线路连续硬失败计数（用于判定首选线路是否该作废） */
   _lineFails = [];
 
-  /** 最近一次测速时间戳（0 = 从未测速） */
-  _probeAt = 0;
-
-  /** 最近一次测速是否至少有一条线路可用 */
-  _probeOK = false;
+  /**
+   * 测速缓存到期时间戳（0 = 从未测速）。
+   * 由「测速时间 + 有效期」直接算好：成功 10 分钟、全部失败 60 秒，
+   * 判定时只比一次时间，不用再单独维护「上次测速时间 + 是否成功」两个字段。
+   */
+  _probeUntil = 0;
 
   /** 进行中的测速 Promise（并发请求共享，避免重复测速） */
   _probing = null;
@@ -682,8 +682,7 @@ class PicaSource extends ComicSource {
     this._lineBest = -1;
     this._lineMs = [];
     this._lineFails = [];
-    this._probeAt = 0;
-    this._probeOK = false;
+    this._probeUntil = 0;
     return uniq;
   }
 
@@ -776,7 +775,7 @@ class PicaSource extends ComicSource {
     return cost + 800;
   }
 
-  /** 探测单条线路：GET {host}/status.json（无需签名、无需登录） */
+  /** 探测单条线路：GET {host}/status.json（无需签名、无需登录），返回 { idx, weight } */
   async _probeOne(line, idx) {
     const start = new Date().getTime();
     const url = line.host + PICA_PROBE_PATH;
@@ -803,15 +802,15 @@ class PicaSource extends ComicSource {
           code = 0;
         }
       }
-      return { idx: idx, weight: this._probeWeight(status, code, ms), ms: ms, status: status };
+      return { idx: idx, weight: this._probeWeight(status, code, ms) };
     } catch (e) {
-      return { idx: idx, weight: -1, ms: -1, status: 0 };
+      return { idx: idx, weight: -1 };
     }
   }
 
   /**
    * 并发测速所有候选线路（互不阻塞，谁先回谁算谁的）。
-   * 结果写入 _lineMs / _probeAt / _probeOK，最优者同步到 _lineBest 并落盘。
+   * 结果写入 _lineMs / _probeUntil，最优者同步到 _lineBest 并落盘。
    *
    * 关键：不等「最慢的那条」。首条可用线路回来后只再等 PICA_PROBE_GRACE 毫秒就收口，
    * 用已到的结果定案（避免一条慢线路把首次请求拖满超时）；后到的结果仍会补写
@@ -851,18 +850,15 @@ class PicaSource extends ComicSource {
       }
 
       this._lineMs = weights;
-      this._probeAt = new Date().getTime();
+      // 一次算好缓存到期时间：成功 10 分钟；全部失败（退化为原顺序回退）60 秒后重试
+      this._probeUntil = new Date().getTime() + (best >= 0 ? PICA_PROBE_KEEP : PICA_PROBE_RETRY);
 
       if (best >= 0) {
-        this._probeOK = true;
         this._lineBest = best;
-        this._lineIdx = best;
         this._lineFails[best] = 0;
         this._saveLine(lines[best].id);
-      } else {
-        // 全部超时 / 全部 5xx：保留记忆线路，请求按原顺序回退，不阻塞
-        this._probeOK = false;
       }
+      // best < 0（全部超时 / 全部 5xx）：保留记忆线路，请求按原顺序回退，不阻塞
 
       if (open) open();
     };
@@ -916,7 +912,7 @@ class PicaSource extends ComicSource {
   /**
    * 确保有一条「可用首选线路」。
    *  · 用户填了自定义接口地址 / 选了固定线路 → 尊重用户选择，测速只给兜底线路排序；
-   *  · 缓存有效（10 分钟）→ 零开销直接返回；
+   *  · 缓存未过期（成功 10 分钟 / 全失败 60 秒）→ 零开销直接返回；
    *  · 已有记忆线路（cookie / 进程内存）→ 后台测速预热，本次请求立刻用旧线路发出；
    *  · 冷启动（没有任何记忆）→ 等这次测速（内部有 grace 早收口，约「最快线路 + 180ms」）；
    *  · force = 手动刷新线路 → 等测速结果。
@@ -931,7 +927,7 @@ class PicaSource extends ComicSource {
     // 用户显式指定：自定义地址（或固定线路）直接作首选，绝不因测速而改写
     const prefIdx = this._preferIdx();
     if (prefIdx >= 0 && !force) {
-      if (this._probeAt === 0) this._startProbe(); // 静默预热，不阻塞本次请求
+      if (this._probeUntil === 0) this._startProbe(); // 静默预热，不阻塞本次请求
       return prefIdx;
     }
     if (prefIdx >= 0 && force) {
@@ -943,11 +939,8 @@ class PicaSource extends ComicSource {
       return prefIdx;
     }
 
-    const now = new Date().getTime();
-    if (!force && this._probeAt > 0) {
-      const keep = this._probeOK ? PICA_PROBE_KEEP : PICA_PROBE_RETRY;
-      if (now - this._probeAt < keep) return this._lineBest;
-    }
+    // 缓存未过期（成功 10 分钟 / 全失败 60 秒，到期时间在测速收口时算好）→ 零开销
+    if (!force && new Date().getTime() < this._probeUntil) return this._lineBest;
 
     if (this._probing) {
       // 已有测速在跑：冷启动（还没有任何可用线路）时共享这次结果，
@@ -1018,8 +1011,7 @@ class PicaSource extends ComicSource {
     this._lineFails[idx] = n;
     if (idx === this._lineBest && n >= 2) {
       this._lineFails[idx] = 0;
-      this._probeAt = 0;
-      this._probeOK = false;
+      this._probeUntil = 0;
     }
   }
 
@@ -1061,7 +1053,6 @@ class PicaSource extends ComicSource {
     for (let i = 0; i < lines.length; i++) {
       if (lines[i].id === id) {
         this._lineBest = i;
-        this._lineIdx = i;
         return;
       }
     }
@@ -1162,7 +1153,6 @@ class PicaSource extends ComicSource {
         continue;
       }
 
-      this._lineIdx = idx;
       this._lastLine = line.name;
       this._lastStatus = status;
       this._failStreak = 0;
@@ -1180,8 +1170,7 @@ class PicaSource extends ComicSource {
     this._failStreak = this._num(this._failStreak, 0) + 1;
     if (this._failStreak >= 2) {
       this._failStreak = 0;
-      this._probeAt = 0;
-      this._probeOK = false;
+      this._probeUntil = 0;
     }
 
     if (soft401) {

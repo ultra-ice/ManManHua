@@ -26,7 +26,7 @@
  *  5. **详情页**：信息区 `.de-info__box`
  *       .comic-title                标题（文本纯净）
  *       .de-info__cover img        封面（懒加载 data-src，!cover-400 规格）
- *       .comic-author .name a      作者
+ *       .comic-author .name a      作者（可多个；单个节点内可能是 "A / B" 拼接串）
  *       .comic-status .text        「题材: 冒险 热血 玄幻」「收藏: …」「人气: …」
  *       .comic-intro .intro-total  完整简介（.intro 是截断版且混入「展开」按钮）
  *       .de-chapter__title span    连载 / 完结
@@ -57,6 +57,10 @@
  *  - 若站点将来关闭旧接口或对 VIP 章节收紧，接口会返回 code 200 + `data: []`，
  *    本源按「该话暂无可读图片」给出提示（降级方案）。
  *  - 分类 theme_id 缺 11 / 22 / 25，站内筛选区未提供，故未列出。
+ *
+ * 【多作者标签】
+ *  - 作者名先按 MKZ_AUTHOR_SPLIT（/ ／ | ｜ 、 , ， ; ； & ＆）拆分，逐段去空白、
+ *    去重后写入 tags["作者"]，点击标签按「单个作者」搜索；副标题仍用 " / " 拼接展示。
  * ==================================================================
  */
 
@@ -73,6 +77,12 @@ const MKZ_UA =
 const MKZ_LIST_PER_PAGE = 30;
 /** 搜索页每页条数（实测 30） */
 const MKZ_SEARCH_PER_PAGE = 30;
+
+/**
+ * 多作者分隔符：站点常见 "A / B"、"A、B"、"A & B"、"A；B" 等拼接写法。
+ * 只在这些符号处拆分，避免把作者名中的「·」「-」等字符误切。
+ */
+const MKZ_AUTHOR_SPLIT = /[\/／|｜、,，;；&＆]/;
 
 /**
  * 题材 → theme_id
@@ -921,16 +931,24 @@ class MkzhanSource extends ComicSource {
         let cover = this._imgUrl(this._attr(coverEl, "data-src"));
         if (!cover) cover = this._imgUrl(this._attr(coverEl, "src"));
 
-        // ---- 作者（可能多个）
-        const authors = [];
+        // ---- 作者（可能多个：多个 <a>，或单节点里 "A / B" 这类拼接串）
+        const authorNames = [];
         const aNodes = box.querySelectorAll(".comic-author .name a");
         if (aNodes && typeof aNodes.length === "number") {
           for (let i = 0; i < aNodes.length; i++) {
-            const a = this._clean(this._text(aNodes[i]));
-            if (a) authors.push(a);
+            const raw = this._clean(this._text(aNodes[i]));
+            if (!raw) continue;
+            // 同一节点内也可能是拼接串，按常见分隔符拆开；逐段去空白并去重，
+            // 这样点击标签会按「单个作者」检索，而不是拿整串去搜。
+            const pieces = raw.split(MKZ_AUTHOR_SPLIT);
+            for (let j = 0; j < pieces.length; j++) {
+              const name = this._clean(pieces[j]);
+              if (name && authorNames.indexOf(name) < 0) authorNames.push(name);
+            }
           }
         }
-        const author = authors.join(" / ");
+        // 展示用：仍保留拼接形态，避免详情页副标题排版跳变
+        const author = authorNames.join(" / ");
 
         // ---- 题材 / 收藏 / 人气：「题材: 冒险 热血 玄幻」
         const genres = [];
@@ -986,7 +1004,7 @@ class MkzhanSource extends ComicSource {
         const tags = {};
         if (genres.length) tags["题材"] = genres;
         if (statusText) tags["状态"] = [statusText];
-        if (author) tags["作者"] = [author];
+        if (author) tags["作者"] = authorNames;
 
         const sub = [];
         if (author) sub.push(author);

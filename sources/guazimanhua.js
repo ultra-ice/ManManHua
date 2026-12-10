@@ -23,6 +23,8 @@
  *  v1.0.0 统一规范：版本号归一为 1.0.0；url 改为 raw.githubusercontent；
  *         explore 收敛为 3 栏（最近更新 / 人气榜 / 新作榜），标题统一「瓜子漫画·」前缀；
  *         解析 / 搜索 / 分类 / 详情 / 章节 / 图片 / 账号逻辑未改。
+ *         清理：删除未被引用的备用解析器（_parseHotCard / _parsePickRow / _parseRankLi）；
+ *         onClickTag 合并重复分支（作者与题材统一走站内搜索）。
  * ==================================================================
  */
 
@@ -320,68 +322,6 @@ class GuazimanhuaSource extends ComicSource {
   }
 
   /**
-   * 首页「今日热门」卡片 article.comic-card（#hot 区）
-   * 实测结构：a.hot-art > img.cover + span.hot-rank；h3 > a；p 为 "热血 / 玄幻"
-   *
-   * 说明：v1.1.1 起「首页精选」栏目已移除，此解析器暂未被 explore 调用。
-   * 按「解析逻辑保持不变」的要求予以保留，供后续需要时直接复用，不影响运行。
-   */
-  _parseHotCard(el) {
-    if (!el) return null;
-    const a = el.querySelector("a.hot-art") || el.querySelector("a");
-    const id = this._idOf(this._attr(a, "href"), "comic");
-    if (!id) return null;
-
-    const img = el.querySelector("img.cover") || el.querySelector("img");
-    const titleEl = el.querySelector("h3 a") || el.querySelector("h3");
-    const rank = this._text(el.querySelector(".hot-rank"));
-    // 该卡片内唯一的 <p> 就是题材串（"热血 / 玄幻"），不用相邻兄弟选择器以兼容宿主解析器
-    const tagText = this._text(el.querySelector("p"));
-
-    const title = this._text(titleEl) || this._attr(img, "alt").replace(/漫画封面$/, "");
-    if (!title) return null;
-
-    return new Comic({
-      id: id,
-      title: title,
-      subTitle: rank ? "TOP " + rank : "",
-      cover: this._abs(this._attr(img, "src")),
-      tags: this._splitTags(tagText),
-      description: ""
-    });
-  }
-
-  /**
-   * 首页「本周热门」条目 article.pick-row（aside.today-panel 内）
-   * 实测结构：a.pick-art > img.pick-cover + span.rank-badge；.pick-meta h3 a；.pick-meta p
-   *
-   * 说明：同 _parseHotCard，v1.1.1 起暂未被 explore 调用，保留备用。
-   */
-  _parsePickRow(el) {
-    if (!el) return null;
-    const a = el.querySelector("a.pick-art") || el.querySelector("a");
-    const id = this._idOf(this._attr(a, "href"), "comic");
-    if (!id) return null;
-
-    const img = el.querySelector("img.pick-cover") || el.querySelector("img");
-    const titleEl = el.querySelector(".pick-meta h3 a") || el.querySelector("h3 a");
-    const rank = this._text(el.querySelector(".rank-badge"));
-    const tagText = this._text(el.querySelector(".pick-meta p"));
-
-    const title = this._text(titleEl) || this._attr(img, "alt").replace(/漫画封面$/, "");
-    if (!title) return null;
-
-    return new Comic({
-      id: id,
-      title: title,
-      subTitle: rank ? "本周 #" + rank : "",
-      cover: this._abs(this._attr(img, "src")),
-      tags: this._splitTags(tagText),
-      description: ""
-    });
-  }
-
-  /**
    * 更新条目：两种情况共用一套解析
    *  - /update.php：article.timeline-item > .time-cell + .update-card
    *  - 首页 #latest：article.update-card（无 .time-cell，时间在 .update-foot）
@@ -462,33 +402,6 @@ class GuazimanhuaSource extends ComicSource {
       subTitle: this._join([rank ? "第 " + rank + " 名" : "", hot ? "热度 " + hot : ""], " · "),
       cover: this._abs(this._attr(img, "src")),
       tags: tags,
-      description: ""
-    });
-  }
-
-  /**
-   * 首页排行榜列表项（section.rank-card > ol > li）
-   * 该区域只有文字没有封面，因此 cover 留空由宿主显示占位图。
-   *
-   * 说明：v1.1.1 起「首页精选」栏目移除，此解析器暂未被调用，保留备用。
-   */
-  _parseRankLi(el) {
-    if (!el) return null;
-    const a = el.querySelector("a.rank-name") || el.querySelector("a");
-    const id = this._idOf(this._attr(a, "href"), "comic");
-    if (!id) return null;
-
-    const rank = this._text(el.querySelector(".rank-num"));
-    const score = this._text(el.querySelector(".rank-hot"));
-    const title = this._text(a);
-    if (!title) return null;
-
-    return new Comic({
-      id: id,
-      title: title,
-      subTitle: this._join([rank ? "第 " + rank + " 名" : "", score ? "评分 " + score : ""], " · "),
-      cover: "",
-      tags: [],
       description: ""
     });
   }
@@ -896,16 +809,13 @@ class GuazimanhuaSource extends ComicSource {
 
     /**
      * 标签点击。
-     * 返回 PageJumpTarget；「题材」类标签在站内对应 cid，这里统一转为关键词搜索，
-     * 兼容性最好（tag=xxx 在站点会 301 跳转到 cid，不适合直接拼查询串）。
+     * 「题材」类标签在站内对应 cid，但 tag=xxx 会 301 跳转，不适合直接拼查询串，
+     * 因此所有命名空间（作者 / 题材 / 状态）统一走站内搜索；
      * 同时给出 text / keyword 两个键，适配不同版本的搜索页取值。
      */
     onClickTag: (namespace, tag) => {
       const t = this._s(tag).trim();
       if (!t) return null;
-      if (namespace === "作者") {
-        return { page: "search", attributes: { text: t, keyword: t } };
-      }
       return { page: "search", attributes: { text: t, keyword: t } };
     }
   };

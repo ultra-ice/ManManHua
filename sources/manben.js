@@ -68,6 +68,12 @@
  *  - 章节 ID 的提取规则在 loadInfo 与 loadEp 中统一为 `_chapterId()`
  *    （只认站内 /m<数字>/ 路由），并新增 `_resolveEpArg()` 兼容旧签名；
  *    同时支持 c_ 前缀的章节 key、纯数字、完整 URL 以及桥接传来的对象。
+ *
+ * 【阅读容错】
+ *  - loadEp 分页循环不再「一次网络异常就 break」：单页失败先原地重试
+ *    （MB_EP_PAGE_TRY = 2），仍失败则跳过该页继续翻页，只有连续
+ *    MB_EP_FAIL_MAX = 3 页失败才收手；图片按 URL 去重，跳过重叠页不会重复。
+ *  - `_buildChapters(doc)` 去掉从未使用的 html 入参（章节结构全部取自 DOM）。
  * ==================================================================
  */
 
@@ -81,6 +87,15 @@ const MB_LIST_PER_PAGE = 10;
 const MB_SEARCH_PER_PAGE = 12;
 /** 单话最多请求次数（每 2 次约 4 页，留足余量防止死循环） */
 const MB_EP_MAX_REQ = 120;
+
+/** 单页图片接口的尝试次数（首次 + 1 次原地重试），用于吸收偶发网络抖动 */
+const MB_EP_PAGE_TRY = 2;
+
+/** 连续失败页数达到该值才收手：单页失败只跳过，不截断整话 */
+const MB_EP_FAIL_MAX = 3;
+
+/** 重试前的等待基准（毫秒，按第几次重试递增）；环境无定时器时自动跳过等待 */
+const MB_EP_RETRY_DELAY = 220;
 
 /**
  * 题材 → 站内 tagid
@@ -466,6 +481,24 @@ class ManbenSource extends ComicSource {
     }
     if (status === 404) throw new Error("漫本：页面不存在（HTTP 404）");
     throw new Error("漫本：请求异常（HTTP " + status + "）");
+  }
+
+  /**
+   * 等待若干毫秒（重试退避用）。
+   * 宿主若未提供 setTimeout，则立即返回 —— 宁可少一次退避，也不让重试本身报错。
+   */
+  _pause(ms) {
+    return new Promise((resolve) => {
+      try {
+        if (typeof setTimeout !== "function") {
+          resolve();
+          return;
+        }
+        setTimeout(resolve, Math.max(0, Number(ms) || 0));
+      } catch (e) {
+        resolve();
+      }
+    });
   }
 
   /**
@@ -916,7 +949,7 @@ class ManbenSource extends ComicSource {
         if (um && um[1]) updateTime = um[1];
 
         // ---- 章节：3 个 .list 块，跳过空块，每块内部为倒序
-        const chapters = this._buildChapters(doc, html);
+        const chapters = this._buildChapters(doc);
 
         return new ComicDetails({
           title: title,
@@ -940,6 +973,9 @@ class ManbenSource extends ComicSource {
      *                              "PreloadImages":[...]}
      * 图片 URL = ImagePix + Images[i]
      * 一次请求给当前 2 页 + 下 2 页 Preload，故有 Preload 时步进 2，否则步进 1。
+     *
+     * 容错：单页求失败先原地重试（MB_EP_PAGE_TRY），仍失败就跳过该页继续翻，
+     *       只有连续 MB_EP_FAIL_MAX 页都失败才收手；避免一次网络抖动截断整话。
      *
      * 参数：宿主固定按 loadEp(comicId, epId) 调用 —— comicId 是详情页 slug
      *       （mh-xxx），epId 才是章节 key（c_426476）。二者都必须走
@@ -965,6 +1001,11 @@ class ManbenSource extends ComicSource {
       const seen = {};
       let prefix = "";
       let page = 1;
+      // 单页容错状态：偶发抖动先原地重试同一页；仍失败就跳过该页继续往后翻，
+      // 只有「连续 MB_EP_FAIL_MAX 页都失败」才收手，避免一次抖动截断整话。
+      let tryNo = 0;
+      let failStreak = 0;
+      let lastErr = "";
 
       const push = (arr, pix) => {
         if (!arr || typeof arr.length !== "number") return;
@@ -980,6 +1021,7 @@ class ManbenSource extends ComicSource {
 
       while (page <= MB_EP_MAX_REQ) {
         let txt = "";
+        let ok = false;
         try {
           txt = await this._get(
             "/imageshow.ashx?cid=" +
@@ -989,12 +1031,39 @@ class ManbenSource extends ComicSource {
               "&showtype=1&ispre=1&d=" +
               new Date().getTime()
           );
+          ok = true;
         } catch (e) {
-          break;
+          lastErr = this._s(e && e.message) || "网络异常";
+        }
+
+        if (!ok) {
+          // ① 偶发失败：同一页原地重试
+          if (tryNo + 1 < MB_EP_PAGE_TRY) {
+            tryNo++;
+            await this._pause(MB_EP_RETRY_DELAY * tryNo);
+            continue;
+          }
+          // ② 重试仍失败：跳过这一页继续翻页（不 break），连续多页失败才收手
+          tryNo = 0;
+          failStreak++;
+          if (failStreak >= MB_EP_FAIL_MAX) break;
+          page += 1;
+          continue;
         }
 
         const data = this._parseChapterImage(txt);
-        if (!data) break;
+        if (!data) {
+          // 解析不出数据多为「已到末页」；但一张图都没拿到时按一次抖动处理
+          if (!images.length && tryNo + 1 < MB_EP_PAGE_TRY) {
+            tryNo++;
+            await this._pause(MB_EP_RETRY_DELAY * tryNo);
+            continue;
+          }
+          break;
+        }
+
+        tryNo = 0;
+        failStreak = 0;
 
         if (this._s(data.ImagePix).trim()) prefix = this._s(data.ImagePix).trim();
         const prePix = this._s(data.PreloadPix).trim() || prefix;
@@ -1012,7 +1081,13 @@ class ManbenSource extends ComicSource {
         page += hasPre ? 2 : 1;
       }
 
-      if (!images.length) throw new Error("漫本：该话未取到图片（章节 ID 可能已失效）");
+      if (!images.length) {
+        throw new Error(
+          "漫本：该话未取到图片（章节 ID 可能已失效" +
+            (lastErr ? "；最后错误：" + lastErr : "") +
+            "）"
+        );
+      }
       return { images: images };
     },
 
@@ -1074,7 +1149,7 @@ class ManbenSource extends ComicSource {
    * - 站点每个分组都是倒序（新 → 旧），这里统一反转成「旧 → 新」；
    * - 纯数字 key 会被 JS 按数值升序重排，故加 "c_" 前缀锁定插入顺序。
    */
-  _buildChapters(doc, html) {
+  _buildChapters(doc) {
     const blocks = doc.querySelectorAll("#chapterlistload .list");
     if (!blocks || typeof blocks.length !== "number" || blocks.length === 0) return null;
 
