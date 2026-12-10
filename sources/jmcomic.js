@@ -46,6 +46,13 @@
  *  正文：{图床}/media/photos/{epId}/{文件名}（文件名由 /chapter 接口给出）
  *  图床域名：/setting?app_img_shunt=<1..4> 返回的 img_host，测速时顺带取回；
  *            取不到就用内置兜底 cdn-msp.jmapinodeudzn.net，也可在设置里手工指定。
+ *  拼接规则（两个常见 404 陷阱，已由 _imgHost / _photoUrl 统一收口）：
+ *    · img_host 可能是 `//host`、`host`、带尾斜杠、甚至直接给 `.../media` 或 `.../media/photos`；
+ *      一律先规范化成「协议 + 主机 + 可选反代路径」，否则会拼出 /media/media/photos → 404；
+ *    · /chapter 的 images[] 偶尔直接给完整 URL 或 "media/..." 前缀，也要按情况跳过前缀。
+ *  网页线路（jcomic.net）另有一套：页面 src 是**假直链**（img.jcomic.net 全部 404），
+ *  真图在 onerror / data-fallback 的 images.jcomic.net **签名地址**里（X-Amz-Expires=60）。
+ *  所以网页图片默认走签名地址，并在进章节时探一次首图自动纠正策略（见 §八）。
  *  打乱：部分章节把图片纵向切块后逆序拼接，需在 onImageLoad 里用 modifyImage 还原：
  *    epId < 220980  → 不处理（返回空对象，避免无谓开销）
  *    epId < 268850  → 固定 10 块
@@ -69,9 +76,13 @@
  *  5. 图床是否校验 Referer / X-Requested-With：本源默认两者都带，可用开关关掉 Referer。
  *  6. 详情页 web URL 形态：本源按 /album/<id> 拼接，仅影响「用浏览器打开」，不影响解析。
  *  7. 未登录可读范围：部分作品需登录，401 会给出「需要登录」提示，而不是当作线路故障。
- *  8. 网页线路图床：2026-12 实测 img.jcomic.net 的直链全部返回 S3 NoSuchKey
- *     （对象不存在），页面里另带 images.jcomic.net 的**签名**地址（data-fallback，60 秒有效）。
- *     默认仍用直链（与原站网页一致）；若真机图裂，打开设置「网页线路图片用签名地址」再试。
+ *  8. 网页线路图床（2026-12 复核，已改默认值）：
+ *     页面 src 的 `img.jcomic.net/<key>` 实测**全部 S3 NoSuchKey(404)**——桶 jcomic-content
+ *     里没有这些 key，站方是靠 onerror 换成 `images.jcomic.net/<key>?X-Amz-Signature=...`
+ *     才显示出图。所以**必须用签名地址**，本源默认已切到签名（webImgSigned 默认 true），
+ *     并在 loadEp 时探首图自动纠正（imgProbe）。签名有效期只有 60 秒：
+ *     长章节读到后面可能 403，此时用「网页图床替换」挂自己的反代最稳。
+ *     若你的网络连 images.jcomic.net 都不通（本机代理即如此），只能靠反代。
  *  9. 网页站标题里含 `|`、全角符号、假名时能否用 encodeURIComponent 访问 —— 本源统一编码，
  *     若某部作品报 404，多半是这些特殊字符的服务端解码差异，需看实际 URL。
  *
@@ -132,7 +143,9 @@
  *     · 搜索   GET /search/<关键词>       分页 /search/<关键词>/<n>
  *     · 详情   GET /eps/<作品名>          章节 = /page/<作品名>/<话号>
  *     · 阅读   GET /page/<作品名>/<话号>  img.comic-thumb，前 3 张给 src、其余给 data-src
- *     · 图片   https://img.jcomic.net/...，需要 Referer: https://jcomic.net/
+ *     · 图片   src=img.jcomic.net/...（假直链，404），
+ *              onerror/data-fallback=images.jcomic.net/...?X-Amz-Signature=...&X-Amz-Expires=60（真图）
+ *              需 Referer: https://jcomic.net/
  *     · 无需登录、无需 token 头、无 AES 加密，纯网页解析
  *
  *  所以这一版把它做成**并列的第二条线路族群**（不是替代品）：
@@ -145,7 +158,23 @@
  *    内容同源但分类口径、排行、作品 id 都不同；可用性由第三方决定，需自行核验。
  *    分类映射见 JM_WEB_CATS，「总排行 / 最多喜欢」在该站不存在（只能退化为最近更新）。
  *
- * 【九、变更记录】
+ * 【九、图片 404 的定位手册（v1.0.0 修订三）】
+ *  「列表/详情出来了，图全裂」在本源里有四种成因，报错文案与日志能直接分开：
+ *   ① 图床域名不对 / 拼错 → 常见于接口线路：`_imgHost` 已统一规范化（补协议、去 /media 尾巴、
+ *      折叠重复斜杠、数组取首项）；若仍 404，说明 img_host 指到了不带图的镜像，
+ *      loadEp 会探首图并自动退回内置兜底图床（日志写「图床切换：img_host 404 → 内置 …」）。
+ *   ② 图床域名已失效 → 网页线路的 img.jcomic.net 属这一类（假直链）。默认已改用签名地址；
+ *      探针日志写「[图片] 章节首图·signed → HTTP 404」，随后「策略切换：signed → direct」。
+ *   ③ 路径层级多一层 / 少一层 → 会拼出 `/media/media/photos/...` 或丢掉 `/media/photos/`，
+ *      `_photoUrl` 已按 name 形态自动补/去前缀；报错里的「示例地址」可直接肉眼核对层级。
+ *   ④ 请求头不对（Referer / X-Requested-With） → 图床防盗链，通常是 403 而不是 404。
+ *      `_imgHeaders` 对接口图床发 `Referer: https://localhost/`（对齐 APP），
+ *      对自填图床发同站 Referer；网页图发站点根 Referer；都可通过开关关掉。
+ *  探针只打首图（1 个请求），结果按「主机 + 策略」缓存：成功 10 分钟、失败 60 秒。
+ *  两种策略都 404 时不会静默给破图，而是抛错：包含每条地址的 HTTP 状态、示例完整地址
+ *  （日志里留全，含签名参数）、当前请求头、以及三条自救建议。
+ *
+ * 【十、变更记录】
  *  v1.0.0 首版：多候选域名 + 并发测速选优 + 失败回退 + 自定义入口/图床；
  *         分类 / 搜索 / 详情 / 章节 / 图片全套解析；章节统一「旧 → 新」；
  *         与仓库其余 5 源统一 version 1.0.0、3 栏 explore、「禁漫天堂·」前缀。
@@ -185,6 +214,23 @@
  *         ⑤ HTTP 404 的文案点明「该域只提供网页路径（/cat、/eps），没有 /setting 接口」；
  *         ⑥ 网络层归因补 host lookup / socket / connection closed / unreachable 等文本特征；
  *         ⑦ 全挂报错在「多数线路是 HTML/待售/404」时直接提示改用 webMode=web。
+ *  v1.0.0 修订四（图片 404 专项）：
+ *         ① 新增 _imgHost：图床地址统一规范化（补协议 / 去引号 / 去 /media 尾巴 /
+ *            折叠重复斜杠 / 数组取首项 / 支持反代子路径），修掉「img_host 带 /media
+ *            导致拼出 /media/media/photos」这类 404；
+ *         ② 新增 _photoUrl：按 /chapter 返回的 name 形态自动补/去 media、photos 前缀，
+ *            完整 URL 直接透传，不再无条件拼 base + "/media/photos/…"；
+ *         ③ 新增 _absImg：解 HTML 实体（&amp;）、补协议、去掉重复拼接的主机前缀，
+ *            签名地址的查询串一字不动（丢了签名就是 403/404）；
+ *         ④ 网页图片改「签名优先」：修正旧版只读 data-fallback、漏掉前 3 张图
+ *            onerror 里的签名地址的问题（这正是「前 3 张必 404」的直接原因）；
+ *            封面（列表 / 详情）同样接入同一套候选逻辑，不再直接用假直链；
+ *         ⑤ 新增进章节首图探针（imgProbe，默认开）：签名 404 → 自动切直链，
+ *            接口线路 img_host 404 → 自动退回内置图床；结果按主机+策略缓存；
+ *         ⑥ 两种策略都被拒绝时抛可定位的报错：逐条 HTTP 状态 + 示例地址（日志留全）
+ *            + 当前请求头 + 三条自救建议，不再静默返回整章破图；
+ *         ⑦ 新增 webImgHost（网页图床替换，供自建反代）与 imgProbe 两个设置；
+ *            webImgSigned 默认改为 true；图片头补 x-requested-with，自定义图床用同站 Referer。
  * ==================================================================
  */
 
@@ -301,8 +347,28 @@ const JM_BACKUP_MAX = 10;
 /** 发布页结果的有效期（毫秒）：6 小时。过期后下次启用时重新抓 */
 const JM_BACKUP_KEEP = 6 * 60 * 60 * 1000;
 
-/** 内置兜底图床 */
+/** 内置兜底图床（接口线路：{img}/media/albums|photos/...） */
 const JM_DEFAULT_IMG = "https://cdn-msp.jmapinodeudzn.net";
+
+/**
+ * 网页线路的图床域名（站点页面里写死两个，作用不同）：
+ *  · img.jcomic.net    —— 页面 src 里的「直链」。2026-12 实测**全部返回 S3 NoSuchKey(404)**
+ *                         （桶 jcomic-content 里没有这些 key），属于站方故意留的「假直链」；
+ *  · images.jcomic.net —— 页面 onerror / data-fallback 里的**签名地址**，带
+ *                         X-Amz-Signature 与 X-Amz-Expires=60，才是真正能取到图的地址。
+ * 所以网页线路默认走签名地址；直链只在「签名也取不到」或用户强制时使用。
+ */
+const JM_WEB_IMG_DIRECT = "img.jcomic.net";
+const JM_WEB_IMG_SIGNED = "images.jcomic.net";
+
+/** 单张图片探测超时（毫秒）：只探首图，失败就换策略，不能拖住进章节 */
+const JM_IMG_TIMEOUT = 6000;
+
+/** 图片可用性判定缓存（毫秒）：同一图床 + 同一策略，10 分钟内不重复探 */
+const JM_IMG_KEEP = 10 * 60 * 1000;
+
+/** 图片判定「失败」的缓存时长（毫秒）：短一些，避免一次抖动导致长期不用某策略 */
+const JM_IMG_KEEP_BAD = 60 * 1000;
 
 /** 测速探针：/setting 顺带能把图床域名带回来（无需登录、载荷极小） */
 const JM_PROBE_PATH = "/setting?app_img_shunt=1&express=";
@@ -504,7 +570,12 @@ class JmcomicSource extends ComicSource {
       validator: null,
       default: ""
     },
-    /** 自定义图床：留空 = 用 /setting 返回的 img_host（取不到用内置兜底） */
+    /**
+     * 自定义图床（接口线路用）：留空 = 用 /setting 返回的 img_host，取不到再用内置兜底。
+     * 只填「站点根」形式，如 https://cdn-msp.jmapinodeudzn.net；
+     * 若误粘了 /media 或 /media/photos 结尾，会自动去掉，避免拼成 /media/media/photos。
+     * 自建反代也可以填这里（反代需把 /media/... 原样转发到上游图床）。
+     */
     imgBase: {
       title: "自定义图床地址（留空自动获取）",
       type: "input",
@@ -512,15 +583,34 @@ class JmcomicSource extends ComicSource {
       default: ""
     },
     /**
-     * 网页线路的图片优先用页面里自带的「签名兜底地址」（data-fallback）。
-     * 背景：2026-12 实测 img.jcomic.net 的直链全部返回 S3 NoSuchKey（图床可能已迁移），
-     * 而 data-fallback 是带签名的 images.jcomic.net 地址——但签名**只有 60 秒有效期**。
-     * 默认关（跟原站网页行为一致）；图裂时打开它，趁刚进章节的几十秒内加载通常能成功。
+     * 网页线路的图片用「签名地址」还是页面里的「直链」。
+     * 背景（2026-12 实测）：页面 src 里的 img.jcomic.net 直链全部 404（S3 NoSuchKey），
+     * 真正的图在 onerror / data-fallback 的 images.jcomic.net 签名地址里（有效期 60 秒）。
+     * 所以默认开；只有签名地址在你的网络也不可达时，才关掉改用直链（多半仍是 404）。
      */
     webImgSigned: {
-      title: "网页线路图片用签名地址（60 秒有效）",
+      title: "网页图片用签名地址（推荐）",
       type: "switch",
-      default: false
+      default: true
+    },
+    /**
+     * 网页图床替换（留空=用页面给的域名）：填了就把图片域换成它，路径与查询原样保留。
+     * 用于：图床被墙 / 需要自建反代，例如 https://img.example.com 反代 images.jcomic.net。
+     */
+    webImgHost: {
+      title: "网页图床替换（留空=用页面域名）",
+      type: "input",
+      validator: null,
+      default: ""
+    },
+    /**
+     * 进章节时先用首图探一次（1 个请求），确认当前图床策略真能取到图；
+     * 404/403 时自动换另一种策略并记录日志。关掉可省掉这一次请求。
+     */
+    imgProbe: {
+      title: "进章节时探测首图（自动纠正图床）",
+      type: "switch",
+      default: true
     },
     /** 图床防盗链兼容：默认带 Referer（与 APP webview 一致） */
     imgReferer: {
@@ -591,6 +681,9 @@ class JmcomicSource extends ComicSource {
 
   /** 网页线路最近一次失败原因（诊断用） */
   _webWhy = "";
+
+  /** 图床可用性判定缓存：{ "web|signed|images.jcomic.net": {ok,status,why,at} } */
+  _imgCache = {};
 
   /** 有效线路表缓存 + 构建指纹 */
   _linesCache = null;
@@ -1546,8 +1639,10 @@ class JmcomicSource extends ComicSource {
             kind = "json";
             why = "";
             // 顺带把图床域名带回来（只用第一条成功线路的结果）
-            const host = this._clean(this._field(setting, "img_host"));
-            if (host && !this._imgCdn) this._imgCdn = host.replace(/\/+$/, "");
+            // 必须走 _imgHost 规范化：img_host 可能是 //host、host、带尾斜杠、带 /media 尾巴，
+            // 直接拼接会拼出 /media/media/photos → 404。
+            const host = this._imgHost(this._field(setting, "img_host"));
+            if (host && !this._imgCdn) this._imgCdn = host;
           }
         } catch (e) {
           kind = "decrypt";
@@ -2752,7 +2847,8 @@ class JmcomicSource extends ComicSource {
     const shown = this._webTitleOf(this._text(titleEl)) || title;
 
     const img = this._one(card, "img.comic-thumb") || this._one(card, "img");
-    const cover = this._attr(img, "src") || this._attr(img, "data-src");
+    // 封面同样走「签名优先」：页面 src 是假直链，直接用过会整排 404
+    const cover = this._webPickOne(this._webCandOf(img), this._webImgMode());
 
     return new Comic({
       id: JM_WEB_PREFIX + title,
@@ -2832,7 +2928,7 @@ class JmcomicSource extends ComicSource {
       const totalPages = this._webTotalOf(rawTitle);
 
       const img = this._one(block, "img.comic-thumb") || this._one(block, "img");
-      const cover = this._attr(img, "src") || this._attr(img, "data-src");
+      const cover = this._webPickOne(this._webCandOf(img), this._webImgMode());
 
       const authors = this._webAuthors(block);
       const tags = this._webTags(block);
@@ -2882,36 +2978,158 @@ class JmcomicSource extends ComicSource {
   }
 
   /**
-   * 网页阅读页图片：
-   *   前 3 张直接给 src，其余是懒加载的 data-src；
-   *   少数图带 data-locked（"JCOMIC_TRAPS_" + 反转的 base64），需要还原。
+   * 从 onerror / 内联脚本里抠出签名地址。
+   * 页面形态（实测）：
+   *   onerror="this.onerror=null;this.src='https://images.jcomic.net/<key>?X-Amz-...&amp;X-Amz-Signature=...'"
+   * 注意 HTML 实体：属性值里是 `&amp;`，解出来必须还原成 `&`，否则签名参数会被当成名叫
+   * `amp;X-Amz-Signature` 的无效参数 → 403/404。
    */
-  _webImages(doc) {
+  _webSignedOf(text) {
+    const s = this._s(text);
+    if (!s) return "";
+    let m = s.match(/src\s*=\s*['"]([^'"]+)['"]/i);
+    if (!m) m = s.match(/(https?:\/\/images\.[^\s'";]+)/i);
+    if (!m) m = s.match(/(https?:\/\/[^\s'";]+X-Amz-Signature[^\s'";]+)/i);
+    return m && m[1] ? this._absImg(m[1]) : "";
+  }
+
+  /** 懒加载占位图 / 骨架图，不是真正的内容图 */
+  _webImgPlaceholder(u) {
+    const s = this._s(u).toLowerCase();
+    if (!s) return true;
+    if (s.indexOf("data:") === 0) return true;
+    return /(loading|placeholder|lazy|blank|spacer|1x1)/.test(s);
+  }
+
+  /**
+   * 网页阅读页 / 详情页的图片候选集合。
+   * 实测每张图都有两套地址：
+   *   · direct —— src / data-src 里的 img.jcomic.net 直链（**已确认全部 404**）；
+   *   · signed —— data-fallback 或 onerror 里的 images.jcomic.net 签名地址（真正可用）；
+   * 另外少数图把地址藏在 data-locked（"JCOMIC_TRAPS_" + 反转 base64）。
+   * 这里只负责「收集候选」，具体用哪套由 _webPickOne 按策略决定，
+   * 策略可以被打不开时自动纠正（见 _webImgFix）。
+   */
+  _webImgCands(doc) {
     let nodes = this._nodes(doc, "img.comic-thumb");
     if (!nodes.length) nodes = this._nodes(doc, "img.jcomic-img");
 
-    const preferSigned = !!this._setting("webImgSigned", false);
-    const images = [];
+    const out = [];
+    const seen = [];
     for (let i = 0; i < nodes.length; i++) {
-      let url = this._attr(nodes[i], "data-src");
-      if (!url) url = this._attr(nodes[i], "src");
-      const locked = this._attr(nodes[i], "data-locked");
-      if (!url && locked) url = this._webUnlock(locked);
-
-      // 页面自带的签名地址（images.jcomic.net?...X-Amz-Signature=...，约 60 秒有效）
-      // 直链 404 时由设置开关改用它
-      const signed = this._attr(nodes[i], "data-fallback");
-      if (preferSigned && signed) url = signed;
-
-      url = this._s(url).trim();
-      if (!url) continue;
-      if (!/^https?:\/\//i.test(url)) {
-        // 极少数情况给相对路径：补成该站绝对地址
-        url = this._webBase() + (url.charAt(0) === "/" ? url : "/" + url);
-      }
-      if (images.indexOf(url) < 0) images.push(url);
+      const cand = this._webCandOf(nodes[i]);
+      if (!cand) continue;
+      // 同一张图可能既在 src 又在 data-src，用「直链 + 签名 + 还原」去重
+      const sig = cand.direct + "|" + cand.signed + "|" + cand.locked;
+      if (seen.indexOf(sig) >= 0) continue;
+      seen.push(sig);
+      out.push(cand);
     }
-    return images;
+    return out;
+  }
+
+  /** 单个 <img> 元素 → 图片候选（列表封面 / 详情封面 / 正文图共用一套规则） */
+  _webCandOf(node) {
+    if (!node) return null;
+
+    let direct = this._s(this._attr(node, "data-src")) || this._s(this._attr(node, "src"));
+    if (direct && this._webImgPlaceholder(direct)) direct = "";
+    direct = this._absImg(direct);
+
+    let signed = this._s(this._attr(node, "data-fallback"));
+    if (!signed) signed = this._webSignedOf(this._attr(node, "onerror"));
+    signed = this._absImg(signed);
+    if (signed && this._webImgPlaceholder(signed)) signed = "";
+
+    let locked = "";
+    const rawLocked = this._attr(node, "data-locked");
+    if (rawLocked) locked = this._absImg(this._webUnlock(rawLocked));
+
+    if (!direct && !signed && !locked) return null;
+    return { direct: direct, signed: signed, locked: locked };
+  }
+
+  /** 网页图片域名替换（webImgHost）：只换主机，路径与查询串原样保留 */
+  _webImgRewrap(url) {
+    const base = this._imgHost(this._setting("webImgHost", ""));
+    if (!base) return url;
+    const u = this._absImg(url);
+    if (!u) return "";
+    const m = u.match(/^https?:\/\/[^/]+(\/.*)?$/i);
+    return base + (m && m[1] ? m[1] : "");
+  }
+
+  /** 网页图片策略：signed（默认）/ direct */
+  _webImgMode() {
+    return this._setting("webImgSigned", true) ? "signed" : "direct";
+  }
+
+  /** 按策略从一张图的候选里取地址 */
+  _webPickOne(cand, mode) {
+    if (!cand) return "";
+    let u = "";
+    if (mode === "direct") {
+      u = cand.direct || cand.locked || cand.signed;
+    } else {
+      u = cand.signed || cand.locked || cand.direct;
+    }
+    if (!u) return "";
+    return this._webImgRewrap(u);
+  }
+
+  /** 按策略批量取地址（保序去重） */
+  _webPickAll(cands, mode) {
+    const out = [];
+    for (let i = 0; i < cands.length; i++) {
+      const u = this._webPickOne(cands[i], mode);
+      if (!u) continue;
+      if (out.indexOf(u) >= 0) continue;
+      out.push(u);
+    }
+    return out;
+  }
+
+  /** 兼容旧调用：直接给「当前策略」下的图片列表 */
+  _webImages(doc) {
+    return this._webPickAll(this._webImgCands(doc), this._webImgMode());
+  }
+
+  /**
+   * 进章节前的图床自检（只探首图，1 个请求，结果按「主机+策略」缓存）：
+   *   当前策略 200 → 直接用；
+   *   当前策略 404/403/超时 → 换另一种策略再探一次，成功就整体切换并写日志；
+   *   两种都失败 → 返回最后一组地址，由调用方抛带「地址 + 请求头 + 图床来源」的报错。
+   * 这正是「列表/详情能出来、图却 404」最省事的定位手段。
+   */
+  async _webImgFix(cands, mode, label) {
+    const preferred = mode === "direct" ? "direct" : "signed";
+    const urls = this._webPickAll(cands, preferred);
+    if (!cands.length) return { mode: preferred, urls: urls, tried: [] };
+    if (!this._setting("imgProbe", true) || !urls.length) {
+      return { mode: preferred, urls: urls, tried: [] };
+    }
+
+    const headers = this._webImageHeaders();
+    const first = this._webPickOne(cands[0], preferred);
+    const r1 = await this._checkImg(first, "web|" + preferred + "|" + this._hostOf(first), headers, label + "·" + preferred);
+    if (r1.ok) return { mode: preferred, urls: urls, tried: [r1] };
+
+    const altMode = preferred === "signed" ? "direct" : "signed";
+    const altFirst = this._webPickOne(cands[0], altMode);
+    const tried = [r1];
+    if (!altFirst || altFirst === first) {
+      return { mode: preferred, urls: urls, tried: tried };
+    }
+
+    const r2 = await this._checkImg(altFirst, "web|" + altMode + "|" + this._hostOf(altFirst), headers, label + "·" + altMode);
+    tried.push(r2);
+    if (r2.ok) {
+      this._log(
+        "[图片] 策略切换：" + preferred + " 不可用（HTTP " + r1.status + "）→ 改用 " + altMode + "（HTTP 200）"
+      );
+      return { mode: altMode, urls: this._webPickAll(cands, altMode), tried: tried };
+    }
+    return { mode: preferred, urls: urls, tried: tried };
   }
 
   /** 还原 data-locked：去前缀 → 字符串反转 → base64 解码 */
@@ -2951,13 +3169,63 @@ class JmcomicSource extends ComicSource {
     if (!title || !ep) return { images: [] };
 
     const path = "/page/" + this._webSeg(title) + "/" + this._webSeg(ep);
-    const images = await this._webParse(path, "章节图片", (doc) => this._webImages(doc));
-    if (!images.length) {
+    const cands = await this._webParse(path, "章节图片", (doc) => this._webImgCands(doc));
+    if (!cands.length) {
       throw new Error(
         "禁漫天堂（网页线路）：该章节没有解析到图片（" + title + " / " + ep + "），页面结构可能已变更"
       );
     }
-    return { images: images };
+
+    const fixed = await this._webImgFix(cands, this._webImgMode(), "章节首图");
+    if (!fixed.urls.length) {
+      throw new Error("禁漫天堂（网页线路）：图片地址解析为空（" + title + " / " + ep + "）");
+    }
+
+    // 两种策略都被服务器明确拒绝（404/403）才直接报错：
+    // 这时就算把地址交给宿主，也只会得到整章破图，不如给一条能定位的文案。
+    const last = fixed.tried.length ? fixed.tried[fixed.tried.length - 1] : null;
+    if (last && !last.ok && (last.status === 404 || last.status === 403)) {
+      throw new Error(this._imgFailMsg(fixed, cands.length));
+    }
+
+    return { images: fixed.urls };
+  }
+
+  /** 图片全挂时的报错：把地址、图床来源、请求头、可尝试的处理方式一次说清 */
+  _imgFailMsg(fixed, count) {
+    const tried = fixed && fixed.tried ? fixed.tried : [];
+    const rows = [];
+    for (let i = 0; i < tried.length; i++) {
+      const t = tried[i];
+      rows.push(
+        (i === 0 ? "首选 " : "备选 ") +
+          this._hostOf(t.url) +
+          " → HTTP " +
+          this._num(t.status, 0) +
+          (t.why ? "（" + t.why + "）" : "")
+      );
+    }
+
+    let msg = "禁漫天堂（网页线路）：图片取不到（共 " + count + " 张）";
+    msg += rows.length ? "：" + rows.join("；") : "：";
+    const first = tried.length ? tried[0].url : "";
+    if (first) {
+      msg += "。示例地址：" + this._brief(first, 140);
+      // 弹窗里放不下整条签名地址，但日志里要留全的（签名参数往往就是问题所在）
+      this._log("[图片] 完整示例地址：" + first);
+    }
+    const referer = this._setting("imgReferer", true) ? "带 Referer(" + this._webBase() + "/)" : "不带 Referer";
+    msg += "。请求头：" + referer + "。";
+
+    msg +=
+      "判断顺序：两条都 404 → 直链是站方留的假地址、签名地址也被拒；" +
+      "一条 0（DNS/连接失败）+ 一条 404 → 该图床域名在你的网络被污染/不可达；" +
+      "两条都 403 → 防盗链，先关「图片请求附带 Referer」再试。可尝试：" +
+      "①在设置「网页图床替换」里填自己的反代（把 /<key> 与查询串原样转发到 images.jcomic.net）；" +
+      "②关掉「进章节时探测首图」后重进（某些节点只拦探测请求）；" +
+      "③把示例地址贴到浏览器，逐段确认是「目录」「文件名」还是「签名参数」不对。";
+    this._log("[图片] " + msg);
+    return msg;
   }
 
   /**
@@ -3020,32 +3288,272 @@ class JmcomicSource extends ComicSource {
    * 数据 → Comic / ComicDetails
    * ================================================================ */
 
+  /**
+   * 图床基地址规范化（接口线路用）。
+   * 这一步是「图 404」的头号来源：img_host 常见几种脏形态——
+   *   · 没有协议（`//cdn.x.com` / `cdn.x.com`） → 拼出来不是绝对地址，必然取不到；
+   *   · 结尾多一条 `/`、或直接给了 `.../media`、`.../media/photos` → 再拼 `/media/photos`
+   *     就变成 `/media/media/photos/...`，路径多一层 → 404；
+   *   · 带引号 / 尖括号 / 反引号（从文档里复制来的）；
+   *   · 给的是数组或对象（`img_host` 偶尔是 `["a","b"]`）。
+   * 统一收成「协议 + 主机 + 可选反代路径」，且不带 /media 尾巴。
+   */
+  _imgHost(raw) {
+    // 数组 / 桥接 List：取第一个非空项
+    const list = this._arr(raw);
+    if (list && list.length) {
+      for (let i = 0; i < list.length; i++) {
+        const one = this._imgHost(list[i]);
+        if (one) return one;
+      }
+      return "";
+    }
+    if (raw && typeof raw === "object") {
+      const f = this._field(raw, "host") || this._field(raw, "url") || this._field(raw, "domain");
+      const one = this._imgHost(f);
+      return one;
+    }
+
+    let s = this._s(raw).trim();
+    if (!s) return "";
+    // 去引号 / 尖括号 / 反引号 / HTML 实体
+    s = s.replace(/^[\s"'`<>]+/, "").replace(/[\s"'`<>]+$/, "");
+    s = s.replace(/&amp;/gi, "&");
+    if (!s || s === "null" || s === "undefined") return "";
+
+    if (s.indexOf("//") === 0) s = "https:" + s;
+    else if (!/^https?:\/\//i.test(s)) s = "https://" + s.replace(/^\/+/, "");
+
+    // 去 user@ 段
+    s = s.replace(/^(https?:\/\/)[^/@]+@/i, "$1");
+    // 折叠路径里的重复斜杠（`://` 保留）
+    s = s.replace(/([^:])\/{2,}/g, "$1/");
+    s = s.replace(/\/+$/, "");
+    // 去掉误粘的 /media、/media/albums、/media/photos 尾巴
+    s = s.replace(/\/(media(\/(albums|photos|users))?)$/i, "");
+    // 再去一次尾斜杠（上面可能刚删掉一层）
+    s = s.replace(/\/+$/, "");
+
+    if (!/^https?:\/\/[^/]+$/i.test(s) && !/^https?:\/\/[^/]+\/.+/i.test(s)) return "";
+    return s;
+  }
+
+  /** 图床来源标记（诊断用）：custom / setting / default */
+  _imgSource() {
+    if (this._imgHost(this._setting("imgBase", ""))) return "custom";
+    if (this._imgHost(this._imgCdn)) return "setting";
+    return "default";
+  }
+
   /** 图床基地址：自定义 > /setting 取回 > 内置兜底 */
   _imgBase() {
-    const custom = this._normBase(this._setting("imgBase", ""));
+    const custom = this._imgHost(this._setting("imgBase", ""));
     if (custom) return custom;
-    const cdn = this._s(this._imgCdn).trim();
-    if (cdn) return cdn.replace(/\/+$/, "");
+    const cdn = this._imgHost(this._imgCdn);
+    if (cdn) return cdn;
     return JM_DEFAULT_IMG;
+  }
+
+  /** 作品 id 归一（`jm123` / `123` / 带空白 → 纯数字） */
+  _albumId(id) {
+    let s = this._s(id).trim();
+    if (/^jm\d+$/i.test(s)) s = s.slice(2);
+    return s;
   }
 
   /** 封面地址（站点固定规则：{图床}/media/albums/{id}_3x4.jpg） */
   _coverUrl(id) {
-    return this._imgBase() + "/media/albums/" + this._s(id) + "_3x4.jpg";
+    const aid = this._albumId(id);
+    if (!aid) return "";
+    return this._imgBase() + "/media/albums/" + aid + "_3x4.jpg";
+  }
+
+  /**
+   * 正文图片地址：{图床}/media/photos/{epId}/{name}
+   * 兼容三种脏数据：直接给完整 URL；给的是 `//host/...`；name 里已经带了 media 前缀。
+   */
+  _photoUrl(epId, name) {
+    let n = this._s(name).trim();
+    if (!n) return "";
+    if (/^https?:\/\//i.test(n) || n.indexOf("//") === 0) return this._absImg(n);
+
+    n = n.replace(/&amp;/gi, "&").replace(/^\/+/, "");
+    // 少数镜像的 images 数组直接给 "media/photos/<id>/<file>" 或 "photos/<id>/<file>"
+    if (/^media\//i.test(n)) return this._imgBase() + "/" + n;
+    if (/^photos\//i.test(n)) return this._imgBase() + "/media/" + n;
+    return this._imgBase() + "/media/photos/" + this._s(epId).trim() + "/" + n;
+  }
+
+  /** 章节 images[] → 图片地址列表（保序去重，跳过空项） */
+  _apiPhotos(epId, names) {
+    const list = this._arr(names);
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const u = this._photoUrl(epId, list[i]);
+      if (!u) continue;
+      if (out.indexOf(u) >= 0) continue;
+      out.push(u);
+    }
+    return out;
+  }
+
+  /**
+   * 接口线路的图床自检：探首图，失败时按图床来源决定下一步
+   *   custom（用户自填 imgBase） → 不动设置，只写日志（用户可能就是要用这个域）
+   *   setting（/setting 的 img_host） → 退回内置兜底图床重试一次，成功则切换
+   *   default → 已经是兜底，直接返回并写日志
+   */
+  async _apiImgFix(epId, names, images) {
+    if (!images.length || !this._setting("imgProbe", true)) return images;
+
+    const headers = this._imgHeaders();
+    const first = images[0];
+    const r1 = await this._checkImg(first, "api|" + this._hostOf(first), headers, "章节首图");
+    if (r1.ok) return images;
+
+    const src = this._imgSource();
+    this._log(
+      "[图片] 接口图床不可用（来源 " +
+        src +
+        "，HTTP " +
+        r1.status +
+        "，referer=" +
+        (headers.referer || "无") +
+        "）：" +
+        this._imgBase() +
+        " · 示例 " +
+        this._brief(first, 110)
+    );
+
+    if (src !== "setting") return images;
+
+    // img_host 不可用：临时清空，退回内置兜底图床再试一次
+    const saved = this._imgCdn;
+    this._imgCdn = "";
+    const alt = this._apiPhotos(epId, names);
+    const r2 = await this._checkImg(
+      alt.length ? alt[0] : "",
+      "api|" + this._hostOf(alt.length ? alt[0] : ""),
+      headers,
+      "章节首图·兜底"
+    );
+    if (r2.ok) {
+      this._log("[图片] 图床切换：img_host 404 → 内置 " + this._imgBase() + " 可读，本章改用兜底图床");
+      return alt;
+    }
+    this._imgCdn = saved;
+    this._log("[图片] 兜底图床同样不可用（HTTP " + r2.status + "），保留原图床地址");
+    return images;
+  }
+
+  /**
+   * 图片地址通用规范化：补协议、解 HTML 实体、去重复拼接、保留查询串（签名参数不能丢）。
+   * 返回 "" 表示这地址无效（data: / blob: / 空）。
+   */
+  _absImg(raw) {
+    let s = this._s(raw).trim();
+    if (!s) return "";
+    s = s.replace(/&amp;/gi, "&");
+    if (s.indexOf("data:") === 0 || s.indexOf("blob:") === 0) return "";
+
+    if (s.indexOf("//") === 0) s = "https:" + s;
+    else if (!/^https?:\/\//i.test(s)) {
+      // 省略协议的 "img.jcomic.net/xxx"
+      if (/^[a-z0-9.-]+\.[a-z]{2,}\//i.test(s)) s = "https://" + s;
+      else s = this._webBase() + (s.charAt(0) === "/" ? s : "/" + s);
+    }
+
+    // 重复拼接：https://a.com/https://a.com/media/... → 只留后一段（查询串原样保留）
+    const qi = s.indexOf("?");
+    let head = qi >= 0 ? s.slice(0, qi) : s;
+    const tail = qi >= 0 ? s.slice(qi) : "";
+    const again = head.indexOf("http", 1);
+    if (again > 0) head = head.slice(again);
+    // 折叠路径重复斜杠（不动 `://`，不动查询串）
+    head = head.replace(/([^:])\/{2,}/g, "$1/");
+
+    return head + tail;
+  }
+
+  /** 取 URL 的主机名（诊断 / 缓存 key 用） */
+  _hostOf(url) {
+    const s = this._s(url);
+    const m = s.match(/^https?:\/\/([^/?#]+)/i);
+    return m && m[1] ? m[1].toLowerCase() : "";
+  }
+
+  /**
+   * 图片可用性探测：只关心 HTTP 状态（不解析内容）。
+   * 结果按 key 缓存：成功 10 分钟、失败 60 秒，避免每章节都多打一个请求。
+   */
+  async _checkImg(url, key, headers, label) {
+    const u = this._s(url);
+    if (!u) return { ok: false, status: 0, why: "图片地址为空", at: new Date().getTime(), url: "" };
+
+    const now = new Date().getTime();
+    const ck = this._s(key) || this._hostOf(u);
+    const hit = this._imgCache[ck];
+    if (hit && now - this._num(hit.at, 0) < (hit.ok ? JM_IMG_KEEP : JM_IMG_KEEP_BAD)) return hit;
+
+    let status = 0;
+    let why = "";
+    try {
+      const res = await this._raceTimeout(Network.get(u, headers), JM_IMG_TIMEOUT, label || "图片");
+      status = res && typeof res.status === "number" ? res.status : 0;
+      if (!status) why = "无 HTTP 状态（连接被拦截/未返回）";
+    } catch (e) {
+      const info = this._netCat(this._s(e && e.message));
+      status = 0;
+      why = info.why;
+    }
+
+    const rec = {
+      ok: status === 200,
+      status: status,
+      why: status === 200 ? "" : why || this._httpWhy(status, this._httpCat(status)),
+      at: new Date().getTime(),
+      url: u
+    };
+    this._imgCache[ck] = rec;
+    // 日志把「哪张图 + 什么状态 + 带了什么 Referer」放在一行，真机一眼能看出是哪段不对
+    const ref = headers && headers.referer ? "referer=" + headers.referer : "无 referer";
+    this._log(
+      "[图片] " +
+        (label || "首图") +
+        " → HTTP " +
+        status +
+        (rec.ok ? " · 可读" : " · " + rec.why) +
+        " · " +
+        ref +
+        " · " +
+        this._brief(u, 110)
+    );
+    return rec;
+  }
+
+  /** 图片 Referer：自定义图床给同站引用，内置接口图床对齐 APP 的 localhost */
+  _imgReferer() {
+    if (this._imgHost(this._setting("imgBase", ""))) {
+      const base = this._imgHost(this._setting("imgBase", ""));
+      if (base) return base + "/";
+    }
+    return "https://localhost/";
   }
 
   /**
    * 图片请求头：对齐 APP webview。
    * Referer 默认带上（防盗链兼容），可在设置里关掉；Accept 只声明图片类型，
-   * 不带接口用的 token / accept —— 图床与接口域可能不是同一套校验。
+   * 不带接口用的 token —— 图床与接口域可能不是同一套校验。
+   * `x-requested-with` 与现网 APP 图片请求一致，部分节点会校验它。
    */
   _imgHeaders() {
     const h = {
       "user-agent": JM_UA,
       accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-      "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8"
+      "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8",
+      "x-requested-with": JM_APP_PKG
     };
-    if (this._setting("imgReferer", true)) h.referer = "https://localhost/";
+    if (this._setting("imgReferer", true)) h.referer = this._imgReferer();
     return h;
   }
 
@@ -3453,18 +3961,12 @@ class JmcomicSource extends ComicSource {
 
       const data = await this._getObj("/chapter?id=" + eid, "章节图片");
       const names = this._arr(this._field(data, "images"));
-      const base = this._imgBase();
-      const images = [];
-      for (let i = 0; i < names.length; i++) {
-        const n = this._s(names[i]).trim();
-        if (!n) continue;
-        // 个别镜像会直接给出完整 URL，此时原样使用
-        const url = /^https?:\/\//i.test(n) ? n : base + "/media/photos/" + eid + "/" + n;
-        if (images.indexOf(url) < 0) images.push(url);
-      }
+      let images = this._apiPhotos(eid, names);
       if (!images.length) {
         throw new Error("禁漫天堂：该章节没有返回图片（epId " + eid + "）");
       }
+      // 图床可能不可用（img_host 给错域 / 镜像不带图）：探首图，必要时退回内置图床
+      images = await this._apiImgFix(eid, names, images);
       return { images: images };
     },
 
@@ -3473,16 +3975,19 @@ class JmcomicSource extends ComicSource {
      * 返回 { url, headers, modifyImage? }，不需要还原时不带 modifyImage。
      */
     onImageLoad: (url, comicId, epId) => {
-      const u = this._s(url);
+      // 统一做一次地址规范化：补协议、解 &amp;、去重复拼接；
+      // 查询串（签名 X-Amz-*）必须原样保留，否则一定 403/404。
+      const u = this._absImg(url);
 
       // 网页线路的图（jcomic 图床 / w_ 前缀 id）：只补该站 Referer，
       // 且**不做切块还原** —— 那边给的是正常顺序的原图。
-      if (
-        this._isWebId(comicId) ||
-        this._isWebId(epId) ||
-        u.indexOf("jcomic.") >= 0
-      ) {
-        return { url: u, headers: this._webImageHeaders() };
+      if (this._isWebId(comicId) || this._isWebId(epId) || u.indexOf("jcomic.") >= 0) {
+        // 直链（img.jcomic.net）已被站方做成「假地址」，走到这里说明签名地址也没拿到；
+        // 记一条日志，方便真机判断到底是哪一段不对。
+        if (u.indexOf(JM_WEB_IMG_DIRECT) >= 0) {
+          this._log("[图片] 正文图仍是直链（已确认 404）：" + this._brief(u, 110) + "，建议开启「网页图片用签名地址」");
+        }
+        return { url: this._webImgRewrap(u), headers: this._webImageHeaders() };
       }
 
       const out = { url: u, headers: this._imgHeaders() };
@@ -3499,9 +4004,9 @@ class JmcomicSource extends ComicSource {
 
     /** 封面 / 缩略图：网页线路与接口线路的图床头不同，按域名切换 Referer */
     onThumbnailLoad: (url) => {
-      const u = this._s(url);
+      const u = this._absImg(url);
       if (u.indexOf("jcomic.") >= 0) {
-        return { url: u, headers: this._webImageHeaders() };
+        return { url: this._webImgRewrap(u), headers: this._webImageHeaders() };
       }
       return { url: u, headers: this._imgHeaders() };
     },
