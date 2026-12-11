@@ -1,5 +1,5 @@
 /**
- * Mangabz · Venera 漫画源 v1.1.0
+ * Mangabz · Venera 漫画源 v1.1.1
  * 站点：https://www.mangabz.com/ （繁体日漫站，与 xmanhua / dm5 同源代码库）
  *
  * 要点：
@@ -17,7 +17,8 @@
  *  5. 站点是繁体页，搜索建议用繁体关键词；无付费章节、无章节锁。
  */
 
-const MB_BASE = "https://www.mangabz.com";
+const MB_BASE = "https://mangabz.com";
+const MB_ALT = "https://www.mangabz.com"; // 裸域异常时回退
 const MB_IMG = "https://image.mangabz.com";
 const MB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MB_IMG_MAX = 600; // 单话页数上限，防接口异常时跑飞
@@ -26,7 +27,7 @@ const MB_IMG_CONC = 4;  // chapterimage 并发批数
 class MangabzSource extends ComicSource {
   name = "Mangabz";
   key = "mangabz";
-  version = "1.1.0";
+  version = "1.1.1";
   minAppVersion = "1.10.0";
   url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mangabz.js";
 
@@ -41,6 +42,12 @@ class MangabzSource extends ComicSource {
 
   /** 最近一次 loadEp 的章节页地址：图床 Referer 必须与之一致 */
   _imgRef = "";
+  /** 最近一次 loadInfo 的详情页地址：封面图同样校验 Referer */
+  _infoRef = "";
+  /** 章节 id → 页数（从章节名「第1話（12P）」解析，供图片接口算批数） */
+  _epPages = {};
+  /** 最近一次 _chunk 失败的具体归因（图片接口全空时拼进报错） */
+  _chunkWhy = "";
   /** 题材名 → tag 编号（详情页解析所得，供 onClickTag 用） */
   _tagMap = {};
 
@@ -141,20 +148,39 @@ class MangabzSource extends ComicSource {
 
   async _get(path, referer) {
     const p = this._s(path);
-    const url = /^https?:\/\//i.test(p) ? p : MB_BASE + (p.charAt(0) === "/" ? p : "/" + p);
     const headers = {};
     for (const k in this.siteHeaders) {
       if (Object.prototype.hasOwnProperty.call(this.siteHeaders, k)) headers[k] = this.siteHeaders[k];
     }
     if (referer) headers.Referer = referer;
 
-    const res = await Network.get(url, headers);
-    const status = res && typeof res.status === "number" ? res.status : 0;
-    if (status === 404) throw new Error("页面不存在（HTTP 404）：" + url);
-    if (status < 200 || status >= 300) throw new Error("请求失败（HTTP " + status + "）：" + url);
-    const body = this._s(res.body);
-    if (!body) throw new Error("响应内容为空：" + url);
-    return body;
+    // 站内路径：裸域优先，网络层失败 / 5xx 时换 www 再试一次（两域内容一致）
+    const bases = /^https?:\/\//i.test(p) ? [""] : [MB_BASE, MB_ALT];
+    const errs = [];
+    for (let i = 0; i < bases.length; i++) {
+      const url = bases[i] ? bases[i] + (p.charAt(0) === "/" ? p : "/" + p) : p;
+      let res = null;
+      try {
+        res = await Network.get(url, headers);
+      } catch (e) {
+        errs.push(url + "：" + (this._s(e && e.message) || "网络异常"));
+        continue;
+      }
+      const status = res && typeof res.status === "number" ? res.status : 0;
+      if (status === 404) throw new Error("页面不存在（HTTP 404）：" + url);
+      if (status === 403 || status === 429) throw new Error("被站点拦截（HTTP " + status + "）：" + url + "，可稍后重试或更换网络");
+      if (status < 200 || status >= 300) {
+        errs.push(url + "：HTTP " + status);
+        continue;
+      }
+      const body = this._s(res.body);
+      if (!body) {
+        errs.push(url + "：响应内容为空");
+        continue;
+      }
+      return body;
+    }
+    throw new Error("请求失败（" + errs.join("；") + "）");
   }
 
   /** 打开 HTML 并解析：必然 try / finally { doc.dispose(); } */
@@ -244,10 +270,17 @@ class MangabzSource extends ComicSource {
     return args;
   }
 
-  /** 分类列表路径：/manga-list-<tag>-<status>-<sort>[-p<N>]/ */
+  /**
+   * 分类列表路径：
+   *  - top:true   → /manga-list-p<N>/            （全站热门，站点默认序）
+   *  - 其余        → /manga-list-<tag>-<status>-<sort>-p<N>/
+   * sort=2 为「最近更新」，与站点「人氣」默认序不同。
+   */
   _listUrl(args, page) {
     const p = Math.max(1, this._num(page, 1));
-    const core = "/manga-list-" + this._num(args.tag, 0) + "-" + this._num(args.status, 0) + "-" + this._num(args.sort, 0);
+    const a = args || {};
+    if (a.top) return "/manga-list" + (p > 1 ? "-p" + p : "-p1") + "/";
+    const core = "/manga-list-" + this._num(a.tag, 0) + "-" + this._num(a.status, 0) + "-" + this._num(a.sort, 0);
     return p > 1 ? core + "-p" + p + "/" : core + "/";
   }
 
@@ -261,7 +294,7 @@ class MangabzSource extends ComicSource {
       if (p <= 1) throw e;
       body = await this._get(this._listUrl(args, 1) + "?page=" + p);
     }
-    return this._dom(body, (doc) => this._parseList(doc));
+    return this._dom(body, (doc) => this._parseList(doc, p));
   }
 
   /* ---------------- 列表解析 ---------------- */
@@ -298,7 +331,7 @@ class MangabzSource extends ComicSource {
   }
 
   /** 列表页：先按容器定位，容器不可用时退化为全页 <a> 过滤 */
-  _parseList(doc) {
+  _parseList(doc, page) {
     const scopes = [".mh-list", ".manga-list", ".comic-list", ".cate-list", ".list-con", ".list-main", ".box-body", "#manga-list"];
     let nodes = null;
     for (let i = 0; i < scopes.length && !nodes; i++) {
@@ -313,11 +346,29 @@ class MangabzSource extends ComicSource {
       try { nodes = doc.querySelectorAll("a"); } catch (e) { nodes = null; }
     }
     const comics = this._dedupe(this._collect(nodes, (n) => this._cardOf(n)), (c) => c.id);
-    return { comics: comics, maxPage: this._maxPageOf(doc) };
+    return { comics: comics, maxPage: this._maxPageOf(doc, page) };
   }
 
-  _maxPageOf(doc) {
-    let max = 1;
+  /** 末页判定：分页条数字最大值 + 现有的 -pN / ?page=N 兜底；有「下一页」则至少 +1 */
+  _maxPageOf(doc, page) {
+    const cur = Math.max(1, this._num(page, 1));
+    let max = cur;
+
+    let pager = null;
+    try { pager = doc.querySelectorAll(".page-pagination a"); } catch (e) { pager = null; }
+    let hasNext = false;
+    if (pager && typeof pager.length === "number") {
+      for (let i = 0; i < pager.length; i++) {
+        const t = this._text(pager[i]);
+        if (/^\d+$/.test(t)) {
+          const n = this._num(t, 0);
+          if (n > max) max = n;
+        } else if (t === ">" || t.indexOf("下一") >= 0 || t.indexOf("下頁") >= 0) {
+          hasNext = true;
+        }
+      }
+    }
+
     let nodes = null;
     try { nodes = doc.querySelectorAll("a"); } catch (e) { return max; }
     if (!nodes || typeof nodes.length !== "number") return max;
@@ -328,6 +379,7 @@ class MangabzSource extends ComicSource {
       const n = byPath ? this._num(byPath[1], 0) : (byQuery ? this._num(byQuery[1], 0) : 0);
       if (n > max) max = n;
     }
+    if (hasNext) max = Math.max(max, cur + 1);
     return max;
   }
 
@@ -335,16 +387,16 @@ class MangabzSource extends ComicSource {
 
   explore = [
     {
-      // /manga-list-0-0-0/ 全站默认序（实测为最近更新），分页 -p<N>
+      // sort=2 为「最近更新」序（站点 latest 通道），分页 -p<N>
       title: "Mangabz·最近更新",
       type: "multiPageComicList",
-      load: async (page) => await this._listPage({ tag: 0, status: 0, sort: 0 }, page)
+      load: async (page) => await this._listPage({ tag: 0, status: 0, sort: 2 }, page)
     },
     {
-      // sort=1 为人气序（与默认序内容明显不同，具体权重站点未公开）
+      // /manga-list-p<N>/ 是站点「热门」默认序（不带分类段）
       title: "Mangabz·人氣漫畫",
       type: "multiPageComicList",
-      load: async (page) => await this._listPage({ tag: 0, status: 0, sort: 1 }, page)
+      load: async (page) => await this._listPage({ top: true }, page)
     },
     {
       // 首页各推荐位（人氣推薦 / 熱度排行 / 編輯推薦 / 上升最快）汇总，无分页
@@ -371,8 +423,8 @@ class MangabzSource extends ComicSource {
         name: "排序",
         type: "fixed",
         categories: [
-          { label: "默認（最新）", target: { page: "category", attributes: { category: "全部", param: "sort=0" } } },
-          { label: "人氣", target: { page: "category", attributes: { category: "全部", param: "sort=1" } } }
+          { label: "最近更新", target: { page: "category", attributes: { category: "全部", param: "sort=2" } } },
+          { label: "默認", target: { page: "category", attributes: { category: "全部", param: "sort=0" } } }
         ]
       }
     ]
@@ -388,7 +440,7 @@ class MangabzSource extends ComicSource {
     },
 
     ranking: {
-      options: ["sort=0-默認（最新）", "sort=1-人氣"],
+      options: ["sort=2-最近更新", "sort=0-默認", "sort=1-人氣"],
       load: async (option, page) => {
         return await this._listPage(this._listArgs(option, null), page);
       }
@@ -396,8 +448,8 @@ class MangabzSource extends ComicSource {
   };
 
   /* ---------------- 搜索 ----------------
-   * 站内搜索入口在改版中换过多次写法，逐个试到第一个 HTTP 200 为止；
-   * 200 但无卡片视为「无结果」，不再往下试。
+   * 站点搜索入口：/search?title=<kw>&page=<n>（当前口径），旧版用过 keyword / q，
+   * 逐个试到第一个能解析出页面为止；200 但无卡片视为「无结果」，不再往下试。
    */
 
   search = {
@@ -408,10 +460,10 @@ class MangabzSource extends ComicSource {
       const enc = encodeURIComponent(kw);
       const tail = p > 1 ? "&page=" + p : "";
       const cands = [
+        "/search?title=" + enc + tail,
         "/search?keyword=" + enc + tail,
         "/search?q=" + enc + tail,
-        "/search?title=" + enc + tail,
-        "/search-" + enc + "/" + (p > 1 ? "p" + p + "/" : "")
+        "/search-" + enc + (p > 1 ? "-p" + p : "") + "/"
       ];
 
       const errs = [];
@@ -423,7 +475,7 @@ class MangabzSource extends ComicSource {
           errs.push(this._s(e && e.message));
           continue;
         }
-        return this._dom(body, (doc) => this._parseList(doc));
+        return this._dom(body, (doc) => this._parseList(doc, p));
       }
       throw new Error("Mangabz：搜索入口均不可用（已试 " + cands.length + " 个）。" + errs.join("；"));
     }
@@ -467,21 +519,31 @@ class MangabzSource extends ComicSource {
         }
         if (!title) throw new Error("Mangabz：详情页未解析到标题（页面结构可能已变更）");
 
-        /* 封面 */
-        let cover = this._meta(doc, "og:image");
-        if (!cover) {
-          const coverSel = [".detail-info-cover img", ".book-cover img", ".cover img"];
-          for (let i = 0; i < coverSel.length && !cover; i++) {
-            let el = null;
-            try { el = doc.querySelector(coverSel[i]); } catch (e) { el = null; }
-            cover = this._attr(el, "data-src") || this._attr(el, "src");
+        /* 封面：站点把 class 直接挂在 <img> 上（.detail-info-cover 自身就是图片元素），
+           所以先按「自身即 img」匹配，再退后代 img，最后退 og:image */
+        let cover = "";
+        const coverSel = [
+          "img.detail-info-cover", ".detail-info-cover img", ".detail-info-cover",
+          ".detail-info-pic img", ".book-cover img", ".cover img"
+        ];
+        for (let i = 0; i < coverSel.length && !cover; i++) {
+          let el = null;
+          try { el = doc.querySelector(coverSel[i]); } catch (e) { el = null; }
+          if (!el) continue;
+          cover = this._attr(el, "data-src") || this._attr(el, "data-original") || this._attr(el, "src");
+          if (!cover) {
+            let inner = null;
+            try { inner = el.querySelector("img"); } catch (e) { inner = null; }
+            cover = this._attr(inner, "data-src") || this._attr(inner, "data-original") || this._attr(inner, "src");
           }
         }
+        if (!cover) cover = this._meta(doc, "og:image");
         if (cover && cover.indexOf("data:") !== 0) cover = this._abs(cover); else cover = "";
+        if (cover) this._infoRef = MB_BASE + "/" + mid + "bz/"; // 封面图校验 Referer
 
         /* 简介 */
         let desc = "";
-        const descSel = [".detail-info-about", "#intro-all", ".book-intro", ".detail-desc"];
+        const descSel = [".detail-info-content", ".detail-info-about", "#intro-all", ".book-intro", ".detail-desc"];
         for (let i = 0; i < descSel.length && !desc; i++) {
           let el = null;
           try { el = doc.querySelector(descSel[i]); } catch (e) { el = null; }
@@ -489,20 +551,61 @@ class MangabzSource extends ComicSource {
         }
         if (!desc) desc = this._descOf(this._meta(doc, "description"));
 
-        /* 作者 / 状态：行内「作者: xxx 狀態: 連載中 題材: ...」 */
+        /* 作者 / 状态 / 题材：优先结构化 .detail-info-tip（作者、状态、题材三行），
+           取不到再退回整页正则（老版页面把三者排成一行纯文本）。 */
         const tags = {};
-        const am = body.match(/(?:作\s*者|作者)\s*[:：]\s*([\s\S]{1,80}?)(?=\s*(?:狀\s*態|狀態|状\s*态|題\s*材|题材|評\s*分|评分|地\s*区|地区|$))/);
-        const author = am && am[1] ? this._s(am[1]).replace(/\s+/g, " ").trim() : "";
+        const tips = [];
+        const pushTips = (sel) => {
+          let n = null;
+          try { n = doc.querySelectorAll(sel); } catch (e) { n = null; }
+          if (!n || typeof n.length !== "number") return;
+          for (let i = 0; i < n.length; i++) tips.push(n[i]);
+        };
+        pushTips(".detail-info-tip span");
+        pushTips(".detail-info-tip p");
+        pushTips(".detail-info-tip li");
+
+        let author = "";
+        let status = "";
+        let tipGenres = "";
+        for (let i = 0; i < tips.length; i++) {
+          const line = this._text(tips[i]);
+          if (!line) continue;
+          let cut = line.indexOf("：");
+          if (cut < 0) cut = line.indexOf(":");
+          if (cut <= 0) continue;
+          const key = line.slice(0, cut);
+          const val = line.slice(cut + 1).replace(/\s+/g, " ").trim();
+          if (!val) continue;
+          if (/作/.test(key)) author = val;
+          else if (/[狀状]/.test(key)) status = val;
+          else if (/[題题]/.test(key)) tipGenres = val;
+        }
+
+        if (!author) {
+          const am = body.match(/(?:作\s*者|作者)\s*[:：]\s*([\s\S]{1,80}?)(?=\s*(?:狀\s*態|狀態|状\s*态|題\s*材|题材|評\s*分|评分|地\s*区|地区|$))/);
+          author = am && am[1] ? this._s(am[1]).replace(/\s+/g, " ").trim() : "";
+        }
         if (author) tags["作者"] = [author];
 
-        const sm = body.match(/(?:狀\s*態|狀態|状\s*态)\s*[:：]\s*([^\s，,。]{1,8})/);
-        const status = sm && sm[1] ? sm[1] : "";
+        if (!status) {
+          const sm = body.match(/(?:狀\s*態|狀態|状\s*态)\s*[:：]\s*([^\s，,。]{1,8})/);
+          status = sm && sm[1] ? sm[1] : "";
+        }
         if (status) tags["狀態"] = [status];
 
-        /* 全页 <a> 只取一次：题材链接反查编号 + 章节链接，两步共用 */
+        /* 全页 <a> 只取一次：题材链接反查编号 + 章节链接兜底，两步共用 */
         let anchors = null;
         try { anchors = doc.querySelectorAll("a"); } catch (e) { anchors = null; }
         const aCount = anchors && typeof anchors.length === "number" ? anchors.length : 0;
+
+        /* 章节容器：站点把章节全部放进 #chapterlistload，子项即章节 <a>；
+           容器缺失时退回全页 <a> 扫描（老版本 / 镜像差异）。 */
+        let epNodes = null;
+        try { epNodes = doc.querySelectorAll("#chapterlistload a"); } catch (e) { epNodes = null; }
+        const hasBox = !!(epNodes && typeof epNodes.length === "number");
+        if (!hasBox || !epNodes.length) epNodes = anchors;
+        const epCount = epNodes && typeof epNodes.length === "number" ? epNodes.length : 0;
 
         /* 题材：靠 /manga-list-<tag>- 链接反查，编号实时记录，供 onClickTag 用 */
         const genres = [];
@@ -515,6 +618,14 @@ class MangabzSource extends ComicSource {
           this._tagMap[label] = tm[1];
           if (genres.indexOf(label) < 0) genres.push(label);
         }
+        // 结构化「題材：A,B,C」拆开并入，链接反查不到的题材也不丢
+        if (tipGenres) {
+          const parts = tipGenres.replace(/[、,，|]/g, " ").split(/\s+/);
+          for (let i = 0; i < parts.length; i++) {
+            const g = parts[i].trim();
+            if (g && g.length <= 12 && genres.indexOf(g) < 0) genres.push(g);
+          }
+        }
         if (genres.length) tags["題材"] = genres;
 
         const scoreM = body.match(/(\d+(?:\.\d+)?)\s*分/);
@@ -525,18 +636,32 @@ class MangabzSource extends ComicSource {
         const dm = body.match(/(\d{4}-\d{2}-\d{2})/);
         if (dm) updateTime = dm[1];
 
-        /* 章节：/m<章节id>/ 或 /<章节id>-p1/；站点可能倒序，按 id 大小判断后统一正序 */
+        /* 章节：href 形如 /m<章节id>/（同话多页为 -p<N>）；站点可能倒序，按 id 大小判断后统一正序 */
         const eps = [];
-        for (let i = 0; i < aCount; i++) {
-          const path = this._pathOf(this._attr(anchors[i], "href"));
-          const em = path.match(/^\/m(\d+)(?:-p\d+)?\/?$/);
-          if (!em || !em[1]) continue;
-          const name = this._text(anchors[i]);
+        const seenEp = {};
+        for (let i = 0; i < epCount; i++) {
+          const path = this._pathOf(this._attr(epNodes[i], "href"));
+          const em = path.match(/^\/m(\d+)(?:-p\d+|-\d+)?\/?$/);
+          if (!em || !em[1] || seenEp[em[1]]) continue;
+          const name = this._text(epNodes[i]);
           if (!name) continue;
+          seenEp[em[1]] = 1;
           eps.push({ id: em[1], name: name });
+          // 章节名自带页数「第1話（12P）」，记下来给图片接口算批数（页面无 IMAGE_COUNT 时兜底）
+          const pm = name.match(/[（(]\s*(\d+)\s*P\s*[）)]/i);
+          if (pm && pm[1]) this._epPages[em[1]] = this._num(pm[1], 0);
         }
 
-        const uniq = this._dedupe(eps, (e) => e.id);
+        if (!eps.length && hasBox) {
+          // 容器在但没解析出章节 → 大概率是 href 形态变了，报出来方便定位
+          const sample = epCount ? this._attr(epNodes[0], "href") : "";
+          throw new Error(
+            "Mangabz：章节页解析为空（#chapterlistload 有 " + epCount + " 个链接，首条 href=" +
+            (sample || "空") + "），章节链接格式可能已变更"
+          );
+        }
+
+        const uniq = eps;
         if (uniq.length > 1 && this._num(uniq[0].id, 0) > this._num(uniq[uniq.length - 1].id, 0)) {
           uniq.reverse(); // 站点倒序 → 反转成正序
         }
@@ -583,7 +708,12 @@ class MangabzSource extends ComicSource {
 
     onThumbnailLoad: (url) => ({
       url: url,
-      headers: { "User-Agent": MB_UA, Accept: "image/*,*/*;q=0.8", Referer: MB_BASE + "/" }
+      headers: {
+        "User-Agent": MB_UA,
+        Accept: "image/*,*/*;q=0.8",
+        // 图床校验同站 Referer：详情页优先，其次站点首页
+        Referer: this._infoRef || MB_BASE + "/"
+      }
     }),
 
     /** 题材标签：优先跳站内分类（编号由详情页解析所得），否则退化为搜索 */
@@ -598,19 +728,26 @@ class MangabzSource extends ComicSource {
 
   /* ---------------- 章节页参数 & 图片接口 ---------------- */
 
-  /** 从章节页读 CID / MID / VIEWSIGN(_DT) / IMAGE_COUNT */
+  /**
+   * 从章节页读 CID / MID / VIEWSIGN(_DT) / IMAGE_COUNT。
+   * 现行站点不再需要签名参数，这些值只在「旧口径」兜底时用；
+   * 页数优先取页面变量，缺失则用详情页章节名里的「（12P）」。
+   */
   _readCtx(html, cid) {
     const h = this._s(html);
+    const id = this._s(cid);
     const pick = (re) => {
       const m = h.match(re);
       return m && m[1] !== undefined ? m[1] : "";
     };
+    const pageCid = pick(/(?:var|let|const)\s+\w*CID\s*=\s*["']?(\d+)/i);
+    const count = this._num(pick(/(?:var|let|const)\s+\w*(?:IMAGE_COUNT|TOTAL_PAGE|PAGE_COUNT)\s*=\s*["']?(\d+)/i), 0);
     return {
-      cid: pick(/(?:var|let|const)\s+\w*CID\s*=\s*["']?(\d+)/i) || cid,
+      cid: pageCid || id,
       mid: pick(/(?:var|let|const)\s+\w*MID\s*=\s*["']?(\d+)/i),
       dt: pick(/(?:var|let|const)\s+\w*VIEWSIGN_DT\s*=\s*["']([^"']*)["']/i),
       sign: pick(/(?:var|let|const)\s+\w*VIEWSIGN\s*=\s*["']([^"']*)["']/i),
-      count: this._num(pick(/(?:var|let|const)\s+\w*IMAGE_COUNT\s*=\s*["']?(\d+)/i), 0)
+      count: count || this._num(this._epPages[id], 0)
     };
   }
 
@@ -633,82 +770,118 @@ class MangabzSource extends ComicSource {
   }
 
   /**
-   * 逐批取图：先取第 1 批推断「每批张数」，再按 IMAGE_COUNT 算总批数并发拉取。
-   * 接口越界返回 404 / 空数组即视为末批。
+   * 分批取图。接口的 page 是**起始页号**，一次返回 2 页（缓存就绪时 15 页），
+   * 所以按「返回数量」推进游标，每页只保留一次，最后按页号升序输出。
+   * 页数未知时以空批为终点，上限 MB_IMG_MAX。
    */
   async _images(ctx, referer, inline) {
     const first = await this._chunk(ctx, 1, referer);
     if (!first.length) {
       if (inline.length) return inline;
       throw new Error(
-        "Mangabz：图片接口未返回地址（章节 " + ctx.cid + " 第 1 批为空）。" +
-        "可能该话需登录、已被下架，或 chapterimage 接口口径变更。"
+        "Mangabz：图片接口第 1 批未返回地址（章节 " + ctx.cid + "，页数标记 " +
+        (ctx.count || "未知") + "，Referer " + referer + "）。" +
+        "通常表示该话需登录、已下架，或接口路径变更。" +
+        (this._chunkWhy ? "诊断：" + this._chunkWhy : "")
       );
     }
 
-    const chunk = first.length;
-    const total = this._num(ctx.count, 0);
-    const batches = total > 0 ? Math.min(Math.ceil(total / chunk), MB_IMG_MAX) : MB_IMG_MAX;
+    let limit = ctx.count > 0 ? Math.min(this._num(ctx.count, 0), MB_IMG_MAX) : MB_IMG_MAX;
+    const pageMap = {};
+    for (let i = 0; i < first.length; i++) pageMap[i + 1] = first[i];
 
-    const slots = new Array(batches + 1);
-    slots[1] = first;
-    let stopAt = batches;
-    let next = 2;
+    // 每批至少返回 first.length 页，按该步长占位，避免并发重复请求相邻页
+    const step = Math.max(1, first.length);
+    let cursor = first.length + 1;
 
     const pull = async () => {
-      while (next <= stopAt) {
-        const b = next++;
+      while (true) {
+        while (cursor <= limit && pageMap[cursor]) cursor++;
+        if (cursor > limit) return;
+        const start = cursor;
+        cursor = start + step; // 先占一段，避免并发撞同一批
         let arr = [];
         try {
-          arr = await this._chunk(ctx, b, referer);
+          arr = await this._chunk(ctx, start, referer);
         } catch (e) {
           arr = [];
         }
         if (!arr.length) {
-          slots[b] = [];
-          if (b < stopAt) stopAt = b - 1; // 提前收口，后面的批次作废
+          if (start <= limit) limit = start - 1; // 到末页，收口
           continue;
         }
-        slots[b] = arr;
+        for (let i = 0; i < arr.length; i++) {
+          const pg = start + i;
+          if (pg > MB_IMG_MAX) break;
+          if (!pageMap[pg]) pageMap[pg] = arr[i];
+        }
+        if (start + arr.length > cursor) cursor = start + arr.length;
       }
     };
 
     const workers = [];
-    const n = Math.min(MB_IMG_CONC, Math.max(0, batches - 1));
+    const n = Math.min(MB_IMG_CONC, Math.max(0, limit - first.length));
     for (let i = 0; i < n; i++) workers.push(pull());
     if (workers.length) await Promise.all(workers);
 
     const out = [];
     const seen = {};
-    for (let b = 1; b <= stopAt; b++) {
-      const arr = slots[b] || [];
-      for (let i = 0; i < arr.length; i++) {
-        const u = this._s(arr[i]);
-        if (!u || seen[u]) continue;
-        seen[u] = 1;
-        out.push(u);
-      }
+    for (let p = 1; p <= MB_IMG_MAX; p++) {
+      const u = this._s(pageMap[p]);
+      if (!u || seen[u]) continue;
+      seen[u] = 1;
+      out.push(u);
     }
     return out.length ? out : inline;
   }
 
-  /** 单批请求：命中 404 视为章节结束，其它异常上抛 */
+  /** 单批请求：站点现口径挂在章节路径下（只带 cid+page），失败再退旧口径（根路径+签名）  */
   async _chunk(ctx, page, referer) {
-    const url = MB_BASE + "/chapterimage.ashx?cid=" + ctx.cid + "&page=" + page + "&key=" +
-      "&_cid=" + ctx.cid + "&_mid=" + this._s(ctx.mid) + "&_dt=" + encodeURIComponent(this._s(ctx.dt)) +
+    const cid = this._s(ctx.cid);
+    const n = Math.max(1, this._num(page, 1));
+    const headers = { "User-Agent": MB_UA, Accept: "*/*", Referer: referer };
+
+    // 现行接口：/m<章节id>/chapterimage.ashx?cid=<章节id>&page=<页码>
+    const primary = MB_BASE + "/m" + cid + "/chapterimage.ashx?cid=" + cid + "&page=" + n;
+    // 旧口径：根路径 + 签名参数（个别镜像/缓存层仍在用，作兜底）
+    const legacy = MB_BASE + "/chapterimage.ashx?cid=" + cid + "&page=" + n +
+      "&key=&_cid=" + cid + "&_mid=" + this._s(ctx.mid) +
+      "&_dt=" + encodeURIComponent(this._s(ctx.dt)) +
       "&_sign=" + encodeURIComponent(this._s(ctx.sign));
 
-    const res = await Network.get(url, {
-      "User-Agent": MB_UA,
-      Accept: "*/*",
-      Referer: referer
-    });
-    const status = res && typeof res.status === "number" ? res.status : 0;
-    if (status === 404) return [];
-    if (status < 200 || status >= 300) {
-      throw new Error("Mangabz：图片接口 HTTP " + status + "（page=" + page + "）");
+    const urls = [primary, legacy];
+    const tried = [];
+    for (let i = 0; i < urls.length; i++) {
+      let res = null;
+      try {
+        res = await Network.get(urls[i], headers);
+      } catch (e) {
+        tried.push("网络异常（" + (this._s(e && e.message) || "未知") + "）：" + urls[i]);
+        continue;
+      }
+      const status = res && typeof res.status === "number" ? res.status : 0;
+      if (status === 404) {
+        // 主口径 404 时给旧口径一次机会；都 404 才认定为越界（该话结束）
+        if (i === urls.length - 1) return [];
+        tried.push("HTTP 404：" + urls[i]);
+        continue;
+      }
+      if (status === 403 || status === 429) {
+        throw new Error("Mangabz：图片接口被拦截（HTTP " + status + "，page=" + n + "）：" + urls[i]);
+      }
+      if (status < 200 || status >= 300) {
+        tried.push("HTTP " + status + "：" + urls[i]);
+        continue;
+      }
+      const body = this._s(res.body);
+      const out = this._unpack(body, ctx);
+      if (out.length) return out;
+      if (n > 1) return []; // 后续页为空 = 该话结束
+      tried.push("HTTP 200 但解包为空（响应 " + body.length + " 字，开头：" + body.slice(0, 120) + "）：" + urls[i]);
     }
-    return this._unpack(this._s(res.body), ctx);
+    // 第一批解析不出地址时不直接抛：交给上层判断能否用页面内联图兜底，诊断信息留在 _chunkWhy
+    this._chunkWhy = tried.join("；");
+    return [];
   }
 
   /* ---------------- chapterimage 响应解包 ----------------
@@ -767,16 +940,16 @@ class MangabzSource extends ComicSource {
     const s = this._s(src);
     if (!s) return [];
 
-    // 已经是完整 URL 的（改版后可能直接给绝对地址）
-    const abs = this._urlsOf(s);
-    if (abs.length) return abs;
-
     const pixM = s.match(/(?:var\s+)?\w*pix\w*\s*=\s*["']([^"']+)["']/i);
-    const pix = pixM && pixM[1] ? pixM[1] : "";
+    const pix = pixM && pixM[1] ? pixM[1].trim() : "";
 
-    // 数组变量：优先具名（pvalue / imgArray / images），退化到任意最后一个数组字面量
+    // 没有 pix 声明时，源码里可能直接给绝对地址（改版后的形态）
+    const abs = this._urlsOf(s);
+    if (abs.length && !pix) return abs;
+
+    // 数组变量：优先具名（pvalue / imgArray / images），退化到最后一个数组字面量
     let arrRaw = "";
-    const named = s.match(/(?:pvalue|imgArray|imgs|images|arr|list)\s*=\s*\[([\s\S]*?)\]/i);
+    const named = s.match(/(?:pvalue|pvalues|imgArray|imgs|images|arr|list)\s*=\s*\[([\s\S]*?)\]/i);
     if (named) arrRaw = named[1];
     if (!arrRaw) {
       let last = null;
@@ -785,30 +958,31 @@ class MangabzSource extends ComicSource {
       while (m) { last = m; m = re.exec(s); }
       if (last) arrRaw = last[1];
     }
-    if (!arrRaw) return [];
+    if (!arrRaw) return abs.length ? abs : [];
 
-    // 后缀：pvalue[i] = pix + pvalue[i] + '?cid=..&key=..&uk='
+    // 后缀：pvalue[i] = pix + pvalue[i] + '?cid=..&key=..'
     let suffix = "";
     const loop = s.match(/\[\s*i\s*\]\s*=\s*([^;\r\n]+)/i);
     if (loop && loop[1]) {
       const lit = loop[1].match(/['"]([^'"]*)['"]/);
-      if (lit) suffix = lit[1];
+      if (lit && lit[1].charAt(0) === "?") suffix = lit[1];
     }
 
+    const pre = pix.replace(/\/+$/, "");
     const items = this._stringItems(arrRaw);
     const out = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       let u = "";
       if (/^https?:\/\//i.test(it)) u = it;
-      else if (pix) u = pix + (it.charAt(0) === "/" ? it : "/" + it) + suffix;
+      else if (pre) u = pre + "/" + it.replace(/^\/+/, "") + suffix;
       else if (it.indexOf("/") === 0 && ctx && ctx.mid && ctx.cid) {
         u = MB_IMG + "/2/" + ctx.mid + "/" + ctx.cid + it + suffix;
       }
       if (!u) continue;
       if (out.indexOf(u) < 0) out.push(u);
     }
-    return out;
+    return out.length ? out : abs;
   }
 
   /** 从数组字面量内部抠出字符串项 */
