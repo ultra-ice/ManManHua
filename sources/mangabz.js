@@ -1,0 +1,949 @@
+/**
+ * Mangabz · Venera 漫画源 v1.1.0
+ * 站点：https://www.mangabz.com/ （繁体日漫站，与 xmanhua / dm5 同源代码库）
+ *
+ * 要点：
+ *  1. 作品页 /<id>bz/；章节页 /m<章节id>/（m 后面是**章节 id**，不是作品 id），
+ *     一话可分多页，路径加 -p<N>。
+ *  2. 正文图不在 HTML 里：先读章节页里的 CID / MID / VIEWSIGN / VIEWSIGN_DT / IMAGE_COUNT，
+ *     再逐批请求 /chapterimage.ashx?cid=&page=&key=&_cid=&_mid=&_dt=&_sign=。
+ *     响应是 eval(function(p,a,c,k,e,d){...}) 打包脚本 → 本源内置纯 JS 解包（不依赖 eval），
+ *     再按 pix + pvalue[i] + '?cid=..&key=..' 拼直链；
+ *     另兼容 JSON 数组 / 竖线文件名表 / 纯 URL 三种形态。
+ *     图床 image.mangabz.com 校验 Referer，必须回传章节页地址。
+ *  3. 章节列表可能倒序，统一加 "c_" 前缀锁序，loadEp 里剥掉。
+ *  4. 题材编号（/manga-list-<tag>-<status>-<sort>/）站点没有公开映射表，不硬编码；
+ *     改从详情页题材链接实时解析出真实编号，点标签即可进对应分类。
+ *  5. 站点是繁体页，搜索建议用繁体关键词；无付费章节、无章节锁。
+ */
+
+const MB_BASE = "https://www.mangabz.com";
+const MB_IMG = "https://image.mangabz.com";
+const MB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MB_IMG_MAX = 600; // 单话页数上限，防接口异常时跑飞
+const MB_IMG_CONC = 4;  // chapterimage 并发批数
+
+class MangabzSource extends ComicSource {
+  name = "Mangabz";
+  key = "mangabz";
+  version = "1.1.0";
+  minAppVersion = "1.10.0";
+  url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mangabz.js";
+
+  baseUrl = MB_BASE;
+
+  siteHeaders = {
+    "User-Agent": MB_UA,
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,zh-CN;q=0.8",
+    Referer: MB_BASE + "/"
+  };
+
+  /** 最近一次 loadEp 的章节页地址：图床 Referer 必须与之一致 */
+  _imgRef = "";
+  /** 题材名 → tag 编号（详情页解析所得，供 onClickTag 用） */
+  _tagMap = {};
+
+  /* ---------------- 安全取值（桥接值可能是 Map / List / null，禁止直接调方法） ---------------- */
+
+  _s(v) {
+    if (v === null || v === undefined) return "";
+    if (typeof v === "string") return v;
+    try { return String(v); } catch (e) { return ""; }
+  }
+  _num(v, def) {
+    if (typeof v === "number" && !isNaN(v)) return v;
+    const n = parseInt(this._s(v), 10);
+    return isNaN(n) ? (def === undefined ? 0 : def) : n;
+  }
+  _text(el) {
+    if (!el) return "";
+    let raw;
+    try { raw = el.text; } catch (e) { return ""; }
+    return this._s(raw).replace(/\s+/g, " ").trim();
+  }
+  /** Venera 用 el.attributes（Dart Map 桥接），不是 getAttribute */
+  _attr(el, name) {
+    if (!el) return "";
+    let attrs;
+    try { attrs = el.attributes; } catch (e) { return ""; }
+    if (!attrs) return "";
+    const v = attrs[name];
+    return v === undefined || v === null ? "" : this._s(v);
+  }
+  _abs(href) {
+    const h = this._s(href).trim();
+    if (!h) return "";
+    if (/^https?:\/\//i.test(h)) return h;
+    if (h.indexOf("//") === 0) return "https:" + h;
+    return MB_BASE + (h.charAt(0) === "/" ? h : "/" + h);
+  }
+  /** 去掉域名 / query / hash，只留站内路径 */
+  _pathOf(href) {
+    let h = this._s(href).trim();
+    if (!h) return "";
+    h = h.replace(/^https?:\/\/[^\/]+/i, "");
+    const q = h.indexOf("?");
+    if (q >= 0) h = h.slice(0, q);
+    const f = h.indexOf("#");
+    if (f >= 0) h = h.slice(0, f);
+    return h;
+  }
+  /** 逐节点解析并吞掉单条异常，坏卡片不拖垮整页 */
+  _collect(nodes, parseOne) {
+    const out = [];
+    if (!nodes || typeof nodes.length !== "number") return out;
+    for (let i = 0; i < nodes.length; i++) {
+      let item = null;
+      try { item = parseOne(nodes[i]); } catch (e) { item = null; }
+      if (item) out.push(item);
+    }
+    return out;
+  }
+  _dedupe(list, keyOf) {
+    const out = [];
+    const seen = {};
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      const k = keyOf ? keyOf(it) : it;
+      if (!k || seen[k]) continue;
+      seen[k] = 1;
+      out.push(it);
+    }
+    return out;
+  }
+  _join(parts, sep) {
+    const list = [];
+    for (let i = 0; i < parts.length; i++) {
+      const v = this._s(parts[i]).trim();
+      if (v) list.push(v);
+    }
+    return list.join(sep || " · ");
+  }
+  /** 清掉卡片尾部的「最新 第N話」与页面标题尾巴 */
+  _cleanTitle(raw) {
+    let s = this._s(raw).replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    s = s.replace(/\s*(最新|更新至|更新到)\s*第?\s*[0-9.]+\s*[話话]?[\s\S]*$/, "");
+    s = s.replace(/[_|]\s*(mangabz|漫畫吧|漫畫|漫画).*$/i, "");
+    s = s.replace(/\s*[-–—]\s*(mangabz|在線漫畫|在线漫画|漫畫|漫画).*$/i, "");
+    s = s.replace(/^(漫畫|漫画)\s*[:：]\s*/, "");
+    return s.trim();
+  }
+  _descOf(raw) {
+    let s = this._s(raw);
+    s = s.replace(/\[\+\s*(展開|展开)\s*\]/gi, "").replace(/\[-\s*(折疊|折叠)\s*\]/gi, "");
+    s = s.replace(/\s+/g, " ").trim();
+    return s.length > 600 ? s.slice(0, 600) + "…" : s;
+  }
+
+  /* ---------------- 网络与 DOM ---------------- */
+
+  async _get(path, referer) {
+    const p = this._s(path);
+    const url = /^https?:\/\//i.test(p) ? p : MB_BASE + (p.charAt(0) === "/" ? p : "/" + p);
+    const headers = {};
+    for (const k in this.siteHeaders) {
+      if (Object.prototype.hasOwnProperty.call(this.siteHeaders, k)) headers[k] = this.siteHeaders[k];
+    }
+    if (referer) headers.Referer = referer;
+
+    const res = await Network.get(url, headers);
+    const status = res && typeof res.status === "number" ? res.status : 0;
+    if (status === 404) throw new Error("页面不存在（HTTP 404）：" + url);
+    if (status < 200 || status >= 300) throw new Error("请求失败（HTTP " + status + "）：" + url);
+    const body = this._s(res.body);
+    if (!body) throw new Error("响应内容为空：" + url);
+    return body;
+  }
+
+  /** 打开 HTML 并解析：必然 try / finally { doc.dispose(); } */
+  _dom(html, fn) {
+    const doc = new HtmlDocument(this._s(html));
+    try {
+      return fn(doc);
+    } finally {
+      try { doc.dispose(); } catch (e) { /* 释放失败不掩盖真实错误 */ }
+    }
+  }
+
+  /** GET + 解析，回调可拿到 (doc, html) */
+  async _page(path, fn, referer) {
+    const html = await this._get(path, referer);
+    return this._dom(html, (doc) => fn(doc, html));
+  }
+
+  _meta(doc, key) {
+    let list = null;
+    try { list = doc.querySelectorAll("meta"); } catch (e) { return ""; }
+    if (!list || typeof list.length !== "number") return "";
+    for (let i = 0; i < list.length; i++) {
+      const name = this._attr(list[i], "property") || this._attr(list[i], "name");
+      if (name === key) return this._attr(list[i], "content");
+    }
+    return "";
+  }
+
+  /* ---------------- 参数工具（分类 / 搜索共用） ---------------- */
+
+  _parseParams(str) {
+    const out = {};
+    const s = this._s(str);
+    if (!s) return out;
+    const pairs = s.split("&");
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      if (!pair) continue;
+      const eq = pair.indexOf("=");
+      if (eq < 0) continue;
+      let k = pair.slice(0, eq);
+      let v = pair.slice(eq + 1);
+      try { k = decodeURIComponent(k); } catch (e) { /* 保留原值 */ }
+      try { v = decodeURIComponent(v); } catch (e) { /* 保留原值 */ }
+      if (k) out[k] = v;
+    }
+    return out;
+  }
+
+  /** options 可能是 null / 字符串 / 数组（含 Dart List 桥接对象），单项格式 "值-显示名" */
+  _eachOption(options, fn) {
+    if (!options) return;
+    let list = [];
+    if (typeof options === "string") list = [options];
+    else if (options && typeof options.length === "number") {
+      for (let i = 0; i < options.length; i++) list.push(options[i]);
+    } else return;
+
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (typeof item !== "string" || !item) continue; // 非字符串一律跳过
+      const dash = item.indexOf("-");
+      const frag = dash > 0 ? item.slice(0, dash) : item;
+      if (frag) fn(frag);
+    }
+  }
+
+  /** 合并成 {tag, status, sort} 三元参数；非法值回落 0 */
+  _listArgs(param, options) {
+    const args = { tag: 0, status: 0, sort: 0 };
+    const put = (k, v) => {
+      if (k !== "tag" && k !== "status" && k !== "sort") return;
+      const n = this._num(v, -1);
+      if (n >= 0) args[k] = n;
+    };
+    const direct = this._parseParams(param);
+    for (const k in direct) {
+      if (Object.prototype.hasOwnProperty.call(direct, k)) put(k, direct[k]);
+    }
+    this._eachOption(options, (frag) => {
+      const parsed = this._parseParams(frag);
+      for (const k in parsed) {
+        if (Object.prototype.hasOwnProperty.call(parsed, k)) put(k, parsed[k]);
+      }
+    });
+    return args;
+  }
+
+  /** 分类列表路径：/manga-list-<tag>-<status>-<sort>[-p<N>]/ */
+  _listUrl(args, page) {
+    const p = Math.max(1, this._num(page, 1));
+    const core = "/manga-list-" + this._num(args.tag, 0) + "-" + this._num(args.status, 0) + "-" + this._num(args.sort, 0);
+    return p > 1 ? core + "-p" + p + "/" : core + "/";
+  }
+
+  async _listPage(args, page) {
+    const p = Math.max(1, this._num(page, 1));
+    let body = "";
+    try {
+      body = await this._get(this._listUrl(args, p));
+    } catch (e) {
+      // 路径式分页不成立时退回 query 式（两种写法站点都曾用过）
+      if (p <= 1) throw e;
+      body = await this._get(this._listUrl(args, 1) + "?page=" + p);
+    }
+    return this._dom(body, (doc) => this._parseList(doc));
+  }
+
+  /* ---------------- 列表解析 ---------------- */
+
+  /** 作品卡片：任意含 /<id>bz/ 的 <a>，标题优先 title / img.alt */
+  _cardOf(a) {
+    if (!a) return null;
+    const href = this._attr(a, "href");
+    const m = href.match(/(\d+)bz(?=[\/?#]|$)/);
+    if (!m || !m[1]) return null;
+    const id = m[1];
+
+    let img = null;
+    try { img = a.querySelector("img"); } catch (e) { img = null; }
+
+    const raw = this._attr(a, "title") || this._attr(img, "alt") || this._text(a);
+    const title = this._cleanTitle(raw);
+    if (!title) return null;
+
+    let cover = this._attr(img, "data-src") || this._attr(img, "data-original") ||
+      this._attr(img, "data-echo") || this._attr(img, "src");
+    if (cover && cover.indexOf("data:") === 0) cover = "";
+
+    const latest = (this._text(a).match(/第\s*[0-9.]+\s*[話话]/) || [])[0] || "";
+
+    return new Comic({
+      id: id,
+      title: title,
+      subTitle: latest ? "更新至 " + latest : "",
+      cover: this._abs(cover),
+      tags: [],
+      description: ""
+    });
+  }
+
+  /** 列表页：先按容器定位，容器不可用时退化为全页 <a> 过滤 */
+  _parseList(doc) {
+    const scopes = [".mh-list", ".manga-list", ".comic-list", ".cate-list", ".list-con", ".list-main", ".box-body", "#manga-list"];
+    let nodes = null;
+    for (let i = 0; i < scopes.length && !nodes; i++) {
+      let got = null;
+      try { got = doc.querySelectorAll(scopes[i] + " a"); } catch (e) { got = null; }
+      if (!got || typeof got.length !== "number" || !got.length) continue;
+      for (let k = 0; k < got.length; k++) {
+        if (/\d+bz\//.test(this._attr(got[k], "href"))) { nodes = got; break; }
+      }
+    }
+    if (!nodes) {
+      try { nodes = doc.querySelectorAll("a"); } catch (e) { nodes = null; }
+    }
+    const comics = this._dedupe(this._collect(nodes, (n) => this._cardOf(n)), (c) => c.id);
+    return { comics: comics, maxPage: this._maxPageOf(doc) };
+  }
+
+  _maxPageOf(doc) {
+    let max = 1;
+    let nodes = null;
+    try { nodes = doc.querySelectorAll("a"); } catch (e) { return max; }
+    if (!nodes || typeof nodes.length !== "number") return max;
+    for (let i = 0; i < nodes.length; i++) {
+      const href = this._attr(nodes[i], "href");
+      const byPath = this._pathOf(href).match(/-p(\d+)\/?$/);
+      const byQuery = href.match(/[?&]page=(\d+)/);
+      const n = byPath ? this._num(byPath[1], 0) : (byQuery ? this._num(byQuery[1], 0) : 0);
+      if (n > max) max = n;
+    }
+    return max;
+  }
+
+  /* ---------------- 探索页（固定 3 栏） ---------------- */
+
+  explore = [
+    {
+      // /manga-list-0-0-0/ 全站默认序（实测为最近更新），分页 -p<N>
+      title: "Mangabz·最近更新",
+      type: "multiPageComicList",
+      load: async (page) => await this._listPage({ tag: 0, status: 0, sort: 0 }, page)
+    },
+    {
+      // sort=1 为人气序（与默认序内容明显不同，具体权重站点未公开）
+      title: "Mangabz·人氣漫畫",
+      type: "multiPageComicList",
+      load: async (page) => await this._listPage({ tag: 0, status: 0, sort: 1 }, page)
+    },
+    {
+      // 首页各推荐位（人氣推薦 / 熱度排行 / 編輯推薦 / 上升最快）汇总，无分页
+      title: "Mangabz·首頁推薦",
+      type: "multiPageComicList",
+      load: async () => await this._page("/", (doc) => {
+        let nodes = null;
+        try { nodes = doc.querySelectorAll("a"); } catch (e) { nodes = null; }
+        const comics = this._dedupe(this._collect(nodes, (n) => this._cardOf(n)), (c) => c.id);
+        return { comics: comics.slice(0, 40), maxPage: 1 };
+      })
+    }
+  ];
+
+  /* ---------------- 分类页 ----------------
+   * 题材编号（tag）站点未公开，硬编码会指错分类，故面板只放可控的「排序」；
+   * 题材由详情页标签链接实时解析（见 loadInfo / onClickTag），点标签即进对应分类。
+   */
+
+  category = {
+    title: "Mangabz",
+    parts: [
+      {
+        name: "排序",
+        type: "fixed",
+        categories: [
+          { label: "默認（最新）", target: { page: "category", attributes: { category: "全部", param: "sort=0" } } },
+          { label: "人氣", target: { page: "category", attributes: { category: "全部", param: "sort=1" } } }
+        ]
+      }
+    ]
+  };
+
+  categoryComics = {
+    optionList: [
+      { label: "進度", options: ["-全部", "status=1-連載中", "status=2-已完結"] }
+    ],
+
+    load: async (category, param, options, page) => {
+      return await this._listPage(this._listArgs(param, options), page);
+    },
+
+    ranking: {
+      options: ["sort=0-默認（最新）", "sort=1-人氣"],
+      load: async (option, page) => {
+        return await this._listPage(this._listArgs(option, null), page);
+      }
+    }
+  };
+
+  /* ---------------- 搜索 ----------------
+   * 站内搜索入口在改版中换过多次写法，逐个试到第一个 HTTP 200 为止；
+   * 200 但无卡片视为「无结果」，不再往下试。
+   */
+
+  search = {
+    load: async (keyword, options, page) => {
+      const kw = this._s(keyword).trim();
+      if (!kw) return { comics: [], maxPage: 1 };
+      const p = Math.max(1, this._num(page, 1));
+      const enc = encodeURIComponent(kw);
+      const tail = p > 1 ? "&page=" + p : "";
+      const cands = [
+        "/search?keyword=" + enc + tail,
+        "/search?q=" + enc + tail,
+        "/search?title=" + enc + tail,
+        "/search-" + enc + "/" + (p > 1 ? "p" + p + "/" : "")
+      ];
+
+      const errs = [];
+      for (let i = 0; i < cands.length; i++) {
+        let body = "";
+        try {
+          body = await this._get(cands[i]);
+        } catch (e) {
+          errs.push(this._s(e && e.message));
+          continue;
+        }
+        return this._dom(body, (doc) => this._parseList(doc));
+      }
+      throw new Error("Mangabz：搜索入口均不可用（已试 " + cands.length + " 个）。" + errs.join("；"));
+    }
+  };
+
+  /* ---------------- 详情 / 章节 / 图片 ---------------- */
+
+  comic = {
+    idMatch: "mangabz\\.com/\\d+bz",
+
+    link: {
+      domains: ["www.mangabz.com", "mangabz.com"],
+      linkToId: (url) => {
+        const m = this._s(url).match(/(\d+)bz/);
+        return m && m[1] ? m[1] : null;
+      }
+    },
+
+    loadInfo: async (id) => {
+      const mid = this._s(id).trim();
+      if (!/^\d+$/.test(mid)) throw new Error("Mangabz：作品 ID 无效（" + this._s(id) + "）");
+
+      return await this._page("/" + mid + "bz/", (doc, html) => {
+        /** 整页文本，用于抓「作者: / 狀態: / 題材:」这类行内字段 */
+        let body = "";
+        try { body = this._text(doc.querySelector("body")); } catch (e) { body = ""; }
+        if (!body) body = this._s(html).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+        /* 标题：页面标题区 → og:title → <title> */
+        let title = "";
+        const titleSel = [".detail-info-title", ".book-title", "h1"];
+        for (let i = 0; i < titleSel.length && !title; i++) {
+          let el = null;
+          try { el = doc.querySelector(titleSel[i]); } catch (e) { el = null; }
+          title = this._cleanTitle(this._text(el));
+        }
+        if (!title) title = this._cleanTitle(this._meta(doc, "og:title"));
+        if (!title) {
+          const m = this._s(html).match(/<title>([\s\S]*?)<\/title>/i);
+          title = m && m[1] ? this._cleanTitle(m[1]) : "";
+        }
+        if (!title) throw new Error("Mangabz：详情页未解析到标题（页面结构可能已变更）");
+
+        /* 封面 */
+        let cover = this._meta(doc, "og:image");
+        if (!cover) {
+          const coverSel = [".detail-info-cover img", ".book-cover img", ".cover img"];
+          for (let i = 0; i < coverSel.length && !cover; i++) {
+            let el = null;
+            try { el = doc.querySelector(coverSel[i]); } catch (e) { el = null; }
+            cover = this._attr(el, "data-src") || this._attr(el, "src");
+          }
+        }
+        if (cover && cover.indexOf("data:") !== 0) cover = this._abs(cover); else cover = "";
+
+        /* 简介 */
+        let desc = "";
+        const descSel = [".detail-info-about", "#intro-all", ".book-intro", ".detail-desc"];
+        for (let i = 0; i < descSel.length && !desc; i++) {
+          let el = null;
+          try { el = doc.querySelector(descSel[i]); } catch (e) { el = null; }
+          desc = this._descOf(this._text(el));
+        }
+        if (!desc) desc = this._descOf(this._meta(doc, "description"));
+
+        /* 作者 / 状态：行内「作者: xxx 狀態: 連載中 題材: ...」 */
+        const tags = {};
+        const am = body.match(/(?:作\s*者|作者)\s*[:：]\s*([\s\S]{1,80}?)(?=\s*(?:狀\s*態|狀態|状\s*态|題\s*材|题材|評\s*分|评分|地\s*区|地区|$))/);
+        const author = am && am[1] ? this._s(am[1]).replace(/\s+/g, " ").trim() : "";
+        if (author) tags["作者"] = [author];
+
+        const sm = body.match(/(?:狀\s*態|狀態|状\s*态)\s*[:：]\s*([^\s，,。]{1,8})/);
+        const status = sm && sm[1] ? sm[1] : "";
+        if (status) tags["狀態"] = [status];
+
+        /* 全页 <a> 只取一次：题材链接反查编号 + 章节链接，两步共用 */
+        let anchors = null;
+        try { anchors = doc.querySelectorAll("a"); } catch (e) { anchors = null; }
+        const aCount = anchors && typeof anchors.length === "number" ? anchors.length : 0;
+
+        /* 题材：靠 /manga-list-<tag>- 链接反查，编号实时记录，供 onClickTag 用 */
+        const genres = [];
+        for (let i = 0; i < aCount; i++) {
+          const href = this._attr(anchors[i], "href");
+          const tm = href.match(/manga-list-(\d+)-/);
+          if (!tm) continue;
+          const label = this._text(anchors[i]);
+          if (!label || label.length > 12) continue;
+          this._tagMap[label] = tm[1];
+          if (genres.indexOf(label) < 0) genres.push(label);
+        }
+        if (genres.length) tags["題材"] = genres;
+
+        const scoreM = body.match(/(\d+(?:\.\d+)?)\s*分/);
+        if (scoreM) tags["評分"] = [scoreM[1]];
+
+        /* 日期：优先「YYYY-MM-DD」，兜底年份 */
+        let updateTime = "";
+        const dm = body.match(/(\d{4}-\d{2}-\d{2})/);
+        if (dm) updateTime = dm[1];
+
+        /* 章节：/m<章节id>/ 或 /<章节id>-p1/；站点可能倒序，按 id 大小判断后统一正序 */
+        const eps = [];
+        for (let i = 0; i < aCount; i++) {
+          const path = this._pathOf(this._attr(anchors[i], "href"));
+          const em = path.match(/^\/m(\d+)(?:-p\d+)?\/?$/);
+          if (!em || !em[1]) continue;
+          const name = this._text(anchors[i]);
+          if (!name) continue;
+          eps.push({ id: em[1], name: name });
+        }
+
+        const uniq = this._dedupe(eps, (e) => e.id);
+        if (uniq.length > 1 && this._num(uniq[0].id, 0) > this._num(uniq[uniq.length - 1].id, 0)) {
+          uniq.reverse(); // 站点倒序 → 反转成正序
+        }
+
+        // 纯数字 key 会被 JS 按数值重排，加 "c_" 前缀锁序，loadEp 里剥掉
+        const chapters = {};
+        for (let i = 0; i < uniq.length; i++) chapters["c_" + uniq[i].id] = uniq[i].name;
+
+        return new ComicDetails({
+          title: title,
+          subTitle: this._join([author, status], " · "),
+          cover: cover,
+          tags: tags,
+          chapters: uniq.length ? chapters : null,
+          description: desc,
+          updateTime: updateTime,
+          url: MB_BASE + "/" + mid + "bz/"
+        });
+      });
+    },
+
+    loadEp: async (comicId, epId) => {
+      let cid = this._s(epId).trim();
+      if (cid.indexOf("c_") === 0) cid = cid.slice(2);
+      if (!/^\d+$/.test(cid)) throw new Error("Mangabz：章节 ID 无效（" + this._s(epId) + "），请从详情页重新打开");
+
+      const pageUrl = MB_BASE + "/m" + cid + "/";
+      const html = await this._get(pageUrl);
+      const ctx = this._readCtx(html, cid);
+
+      // 页面若已内联图片，作为接口失败时的兜底
+      const inline = this._dom(html, (doc) => this._inlineImages(doc));
+      const images = await this._images(ctx, pageUrl, inline);
+
+      this._imgRef = pageUrl; // 图床校验 Referer，必须回传章节页
+      return { images: images };
+    },
+
+    /** 图床 image.mangabz.com 只认章节页 Referer */
+    onImageLoad: (url) => ({
+      url: url,
+      headers: { "User-Agent": MB_UA, Accept: "image/*,*/*;q=0.8", Referer: this._imgRef || MB_BASE + "/" }
+    }),
+
+    onThumbnailLoad: (url) => ({
+      url: url,
+      headers: { "User-Agent": MB_UA, Accept: "image/*,*/*;q=0.8", Referer: MB_BASE + "/" }
+    }),
+
+    /** 题材标签：优先跳站内分类（编号由详情页解析所得），否则退化为搜索 */
+    onClickTag: (namespace, tag) => {
+      const t = this._s(tag).trim();
+      if (!t) return null;
+      const tagId = this._tagMap[t];
+      if (tagId) return { page: "category", attributes: { category: t, param: "tag=" + tagId } };
+      return { page: "search", attributes: { text: t, keyword: t } };
+    }
+  };
+
+  /* ---------------- 章节页参数 & 图片接口 ---------------- */
+
+  /** 从章节页读 CID / MID / VIEWSIGN(_DT) / IMAGE_COUNT */
+  _readCtx(html, cid) {
+    const h = this._s(html);
+    const pick = (re) => {
+      const m = h.match(re);
+      return m && m[1] !== undefined ? m[1] : "";
+    };
+    return {
+      cid: pick(/(?:var|let|const)\s+\w*CID\s*=\s*["']?(\d+)/i) || cid,
+      mid: pick(/(?:var|let|const)\s+\w*MID\s*=\s*["']?(\d+)/i),
+      dt: pick(/(?:var|let|const)\s+\w*VIEWSIGN_DT\s*=\s*["']([^"']*)["']/i),
+      sign: pick(/(?:var|let|const)\s+\w*VIEWSIGN\s*=\s*["']([^"']*)["']/i),
+      count: this._num(pick(/(?:var|let|const)\s+\w*IMAGE_COUNT\s*=\s*["']?(\d+)/i), 0)
+    };
+  }
+
+  /** 页面里若已内联正文图（旧版或渲染后快照），取来兜底 */
+  _inlineImages(doc) {
+    let nodes = null;
+    try { nodes = doc.querySelectorAll("img"); } catch (e) { return []; }
+    if (!nodes || typeof nodes.length !== "number") return [];
+    const out = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const src = this._attr(nodes[i], "data-src") || this._attr(nodes[i], "data-original") ||
+        this._attr(nodes[i], "src");
+      if (!src || src.indexOf("data:") === 0) continue;
+      const abs = this._abs(src);
+      if (abs.indexOf("mangabz") < 0) continue;   // 排掉广告与站点图标
+      if (!/\.(jpg|jpeg|png|webp)/i.test(abs)) continue;
+      if (out.indexOf(abs) < 0) out.push(abs);
+    }
+    return out;
+  }
+
+  /**
+   * 逐批取图：先取第 1 批推断「每批张数」，再按 IMAGE_COUNT 算总批数并发拉取。
+   * 接口越界返回 404 / 空数组即视为末批。
+   */
+  async _images(ctx, referer, inline) {
+    const first = await this._chunk(ctx, 1, referer);
+    if (!first.length) {
+      if (inline.length) return inline;
+      throw new Error(
+        "Mangabz：图片接口未返回地址（章节 " + ctx.cid + " 第 1 批为空）。" +
+        "可能该话需登录、已被下架，或 chapterimage 接口口径变更。"
+      );
+    }
+
+    const chunk = first.length;
+    const total = this._num(ctx.count, 0);
+    const batches = total > 0 ? Math.min(Math.ceil(total / chunk), MB_IMG_MAX) : MB_IMG_MAX;
+
+    const slots = new Array(batches + 1);
+    slots[1] = first;
+    let stopAt = batches;
+    let next = 2;
+
+    const pull = async () => {
+      while (next <= stopAt) {
+        const b = next++;
+        let arr = [];
+        try {
+          arr = await this._chunk(ctx, b, referer);
+        } catch (e) {
+          arr = [];
+        }
+        if (!arr.length) {
+          slots[b] = [];
+          if (b < stopAt) stopAt = b - 1; // 提前收口，后面的批次作废
+          continue;
+        }
+        slots[b] = arr;
+      }
+    };
+
+    const workers = [];
+    const n = Math.min(MB_IMG_CONC, Math.max(0, batches - 1));
+    for (let i = 0; i < n; i++) workers.push(pull());
+    if (workers.length) await Promise.all(workers);
+
+    const out = [];
+    const seen = {};
+    for (let b = 1; b <= stopAt; b++) {
+      const arr = slots[b] || [];
+      for (let i = 0; i < arr.length; i++) {
+        const u = this._s(arr[i]);
+        if (!u || seen[u]) continue;
+        seen[u] = 1;
+        out.push(u);
+      }
+    }
+    return out.length ? out : inline;
+  }
+
+  /** 单批请求：命中 404 视为章节结束，其它异常上抛 */
+  async _chunk(ctx, page, referer) {
+    const url = MB_BASE + "/chapterimage.ashx?cid=" + ctx.cid + "&page=" + page + "&key=" +
+      "&_cid=" + ctx.cid + "&_mid=" + this._s(ctx.mid) + "&_dt=" + encodeURIComponent(this._s(ctx.dt)) +
+      "&_sign=" + encodeURIComponent(this._s(ctx.sign));
+
+    const res = await Network.get(url, {
+      "User-Agent": MB_UA,
+      Accept: "*/*",
+      Referer: referer
+    });
+    const status = res && typeof res.status === "number" ? res.status : 0;
+    if (status === 404) return [];
+    if (status < 200 || status >= 300) {
+      throw new Error("Mangabz：图片接口 HTTP " + status + "（page=" + page + "）");
+    }
+    return this._unpack(this._s(res.body), ctx);
+  }
+
+  /* ---------------- chapterimage 响应解包 ----------------
+   * 站点会按需返回四种形态，这里统一归一成 URL 数组：
+   *   ① JSON 数组 ["https://....jpg", ...]
+   *   ② eval(function(p,a,c,k,e,d){...}(...)) 打包脚本（内含 pix + pvalue + 后缀）
+   *   ③ 竖线文件名表 1_8a2b|2_9c3d|（需用 MID/CID 拼 image.mangabz.com/2/<mid>/<cid>/）
+   *   ④ 其它纯 URL 文本
+   */
+
+  _unpack(text, ctx) {
+    const raw = this._s(text).trim();
+    if (!raw) return [];
+
+    // ① 直接 JSON 数组
+    const direct = this._fromJson(raw);
+    if (direct.length) return direct;
+
+    // ② 打包脚本 → 解包后静态求值
+    let src = raw;
+    if (raw.indexOf("eval(") >= 0 || /function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*d\s*\)/.test(raw)) {
+      const code = this._unpackPacker(raw);
+      if (code) src = code;
+    }
+    const fromCode = this._fromCode(src, ctx);
+    if (fromCode.length) return fromCode;
+
+    // ③ 竖线文件名表
+    const piped = this._fromPipe(src, ctx);
+    if (piped.length) return piped;
+
+    // ④ 纯 URL
+    return this._urlsOf(src);
+  }
+
+  _fromJson(raw) {
+    let v = null;
+    try { v = JSON.parse(raw); } catch (e) { v = null; }
+    if (!v || typeof v.length !== "number") return [];
+
+    const out = [];
+    for (let i = 0; i < v.length; i++) {
+      const item = v[i];
+      if (typeof item !== "string") continue;
+      const s = item.trim();
+      if (!s) continue;
+      if (/^https?:\/\//i.test(s)) {
+        if (out.indexOf(s) < 0) out.push(s);
+      }
+    }
+    return out;
+  }
+
+  /** 解包后的源码里找 pix / 数组 / 后缀，拼出直链 */
+  _fromCode(src, ctx) {
+    const s = this._s(src);
+    if (!s) return [];
+
+    // 已经是完整 URL 的（改版后可能直接给绝对地址）
+    const abs = this._urlsOf(s);
+    if (abs.length) return abs;
+
+    const pixM = s.match(/(?:var\s+)?\w*pix\w*\s*=\s*["']([^"']+)["']/i);
+    const pix = pixM && pixM[1] ? pixM[1] : "";
+
+    // 数组变量：优先具名（pvalue / imgArray / images），退化到任意最后一个数组字面量
+    let arrRaw = "";
+    const named = s.match(/(?:pvalue|imgArray|imgs|images|arr|list)\s*=\s*\[([\s\S]*?)\]/i);
+    if (named) arrRaw = named[1];
+    if (!arrRaw) {
+      let last = null;
+      const re = /=\s*\[([\s\S]*?)\]/g;
+      let m = re.exec(s);
+      while (m) { last = m; m = re.exec(s); }
+      if (last) arrRaw = last[1];
+    }
+    if (!arrRaw) return [];
+
+    // 后缀：pvalue[i] = pix + pvalue[i] + '?cid=..&key=..&uk='
+    let suffix = "";
+    const loop = s.match(/\[\s*i\s*\]\s*=\s*([^;\r\n]+)/i);
+    if (loop && loop[1]) {
+      const lit = loop[1].match(/['"]([^'"]*)['"]/);
+      if (lit) suffix = lit[1];
+    }
+
+    const items = this._stringItems(arrRaw);
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      let u = "";
+      if (/^https?:\/\//i.test(it)) u = it;
+      else if (pix) u = pix + (it.charAt(0) === "/" ? it : "/" + it) + suffix;
+      else if (it.indexOf("/") === 0 && ctx && ctx.mid && ctx.cid) {
+        u = MB_IMG + "/2/" + ctx.mid + "/" + ctx.cid + it + suffix;
+      }
+      if (!u) continue;
+      if (out.indexOf(u) < 0) out.push(u);
+    }
+    return out;
+  }
+
+  /** 从数组字面量内部抠出字符串项 */
+  _stringItems(raw) {
+    const out = [];
+    const re = /["']([^"']*)["']/g;
+    let m = re.exec(raw);
+    while (m) {
+      if (m[1]) out.push(m[1]);
+      m = re.exec(raw);
+    }
+    return out;
+  }
+
+  /** 竖线文件名表：1_8a2b|2_9c3d| → image.mangabz.com/2/<mid>/<cid>/<frag>.jpg */
+  _fromPipe(src, ctx) {
+    const s = this._s(src);
+    if (s.indexOf("|") < 0 || !ctx || !ctx.mid || !ctx.cid) return [];
+    const base = MB_IMG + "/2/" + ctx.mid + "/" + ctx.cid;
+    const out = [];
+    const parts = s.split("|");
+    for (let i = 0; i < parts.length; i++) {
+      const m = parts[i].trim().match(/^(\d+)_([0-9A-Za-z]+)$/);
+      if (!m) continue;
+      const u = base + "/" + m[1] + "_" + m[2] + ".jpg";
+      if (out.indexOf(u) < 0) out.push(u);
+    }
+    return out;
+  }
+
+  _urlsOf(src) {
+    const s = this._s(src);
+    if (!s) return [];
+    const out = [];
+    const re = /https?:\/\/[^\s"'\\<>()\[\]]+\.(?:jpg|jpeg|png|webp|gif)/gi;
+    let m = re.exec(s);
+    while (m) {
+      if (out.indexOf(m[0]) < 0) out.push(m[0]);
+      m = re.exec(s);
+    }
+    return out;
+  }
+
+  /* ---------------- Dean Edwards packer 解包（纯 JS，不调 eval） ---------------- */
+
+  _unpackPacker(text) {
+    const src = this._s(text);
+    const at = src.indexOf("}(");          // 参数列表起点
+    const sp = src.lastIndexOf(".split("); // 字典字符串终点
+    if (at < 0 || sp < 0) return "";
+
+    // 字典串：.split( 前的那个引号是结束引号，反推出起始引号（字典里不会出现同类引号）
+    let i = sp - 1;
+    while (i >= 0 && /\s/.test(src.charAt(i))) i--;
+    const q = src.charAt(i);
+    if (q !== "'" && q !== '"') return "";
+    const dictEnd = i;
+    let dictStart = -1;
+    for (let j = dictEnd - 1; j >= 0; j--) {
+      if (src.charAt(j) === q && src.charAt(j - 1) !== "\\") { dictStart = j; break; }
+    }
+    if (dictStart < 0) return "";
+
+    // 再往回的两个整数：...( 'body' , a , c , 'dict' )
+    let k = dictStart - 1;
+    const numBack = () => {
+      while (k >= 0 && /\s/.test(src.charAt(k))) k--;
+      if (src.charAt(k) === ",") k--;
+      while (k >= 0 && /\s/.test(src.charAt(k))) k--;
+      const end = k + 1;
+      while (k >= 0 && /\d/.test(src.charAt(k))) k--;
+      const s = src.slice(k + 1, end);
+      return s ? parseInt(s, 10) : NaN;
+    };
+    const count = numBack();
+    const base = numBack();
+    if (isNaN(count) || isNaN(base) || !count) return "";
+
+    // 压缩体：} 之后的字面量，闭合引号落在第一个整数之前的逗号前面。
+    // 这里整段切片而不是逐字符读，压缩体内部出现未转义引号也不会截断。
+    let ps = at + 2;
+    while (ps < src.length && /\s/.test(src.charAt(ps))) ps++;
+    const pq = src.charAt(ps);
+    if (pq !== "'" && pq !== '"') return "";
+
+    let pe = k;
+    while (pe >= 0 && /\s/.test(src.charAt(pe))) pe--;
+    if (src.charAt(pe) === ",") pe--;
+    while (pe >= 0 && /\s/.test(src.charAt(pe))) pe--;
+    if (src.charAt(pe) !== pq) return "";
+
+    const dict = this._unescape(src.slice(dictStart + 1, dictEnd)).split("|");
+
+    // e(n)：base 进制、>35 走 charCode+29，等价于 packer 的递归实现
+    const enc = (n) => {
+      let out = "";
+      let x = n;
+      while (true) {
+        const r = x % base;
+        out = (r > 35 ? String.fromCharCode(r + 29) : r.toString(36)) + out;
+        if (x < base) break;
+        x = Math.floor(x / base);
+      }
+      return out;
+    };
+
+    const table = {};
+    for (let n = count - 1; n >= 0; n--) {
+      const token = enc(n);
+      const word = dict[n];
+      table[token] = word === undefined || word === "" ? token : word;
+    }
+
+    const body = this._unescape(src.slice(ps + 1, pe));
+    return body.replace(/\b\w+\b/g, (w) => (table[w] !== undefined ? table[w] : w));
+  }
+
+  /** 处理 JS 字符串里的反斜杠转义 */
+  _unescape(s) {
+    const src = this._s(s);
+    let out = "";
+    for (let i = 0; i < src.length; i++) {
+      const c = src.charAt(i);
+      if (c !== "\\") { out += c; continue; }
+      const n = src.charAt(i + 1);
+      if (n === "n") out += "\n";
+      else if (n === "r") out += "\r";
+      else if (n === "t") out += "\t";
+      else if (n === "u" && /^[0-9a-f]{4}$/i.test(src.substr(i + 2, 4))) {
+        out += String.fromCharCode(parseInt(src.substr(i + 2, 4), 16));
+        i += 4;
+      } else if (n === "\\") out += "\\";
+      else out += n;
+      i++;
+    }
+    return out;
+  }
+}

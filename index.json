@@ -46,5 +46,13 @@
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/jmcomic.js",
     "version": "1.2.0",
     "description": "禁漫天堂（18comic.vip / 18comic.org / jmcomic.me 等镜像）在线漫画源：APP 接口（同域加密 JSON）+ jcomic.net 网页线路双通路，接口域失效时自动降级网页解析；最近更新、同人、短篇，支持自定义入口/路径前缀/图床、多线路测速切换、分类筛选、搜索、详情与章节阅读；R-18 内容，需自行确认年龄与所在地法规。"
+  },
+  {
+    "name": "Mangabz",
+    "key": "mangabz",
+    "fileName": "sources/mangabz.js",
+    "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mangabz.js",
+    "version": "1.1.0",
+    "description": "Mangabz（mangabz.com）繁体日漫在线源：最近更新、人气漫画、首页推荐，支持分类筛选、搜索、详情与章节阅读；章节图走 chapterimage.ashx（eval 打包脚本解包），图床校验 Referer。"
   }
 ]
