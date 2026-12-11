@@ -1,17 +1,19 @@
 /**
- * Mangabz · Venera 漫画源 v1.1.1
+ * Mangabz · Venera 漫画源 v1.1.2
  * 站点：https://www.mangabz.com/ （繁体日漫站，与 xmanhua / dm5 同源代码库）
  *
  * 要点：
- *  1. 作品页 /<id>bz/；章节页 /m<章节id>/（m 后面是**章节 id**，不是作品 id），
- *     一话可分多页，路径加 -p<N>。
- *  2. 正文图不在 HTML 里：先读章节页里的 CID / MID / VIEWSIGN / VIEWSIGN_DT / IMAGE_COUNT，
- *     再逐批请求 /chapterimage.ashx?cid=&page=&key=&_cid=&_mid=&_dt=&_sign=。
+ *  1. 作品页 /<id>bz/；章节页 /m<章节id>/（m 后面是**章节 id**，不是作品 id）。
+ *  2. 正文图不在 HTML 里：先读章节页里的 CID / MID / VIEWSIGN(_DT) / IMAGE_COUNT，再请求
+ *     /m<cid>/chapterimage.ashx?cid=<cid>&page=<n>（page 是**起始页号**，一次返回 2~15 页）。
  *     响应是 eval(function(p,a,c,k,e,d){...}) 打包脚本 → 本源内置纯 JS 解包（不依赖 eval），
  *     再按 pix + pvalue[i] + '?cid=..&key=..' 拼直链；
  *     另兼容 JSON 数组 / 竖线文件名表 / 纯 URL 三种形态。
  *     图床 image.mangabz.com 校验 Referer，必须回传章节页地址。
- *  3. 章节列表可能倒序，统一加 "c_" 前缀锁序，loadEp 里剥掉。
+ *  3. 章节链接以 #chapterlistload 为主（容器直接子 <a> / 容器内 <a> / <li>），
+ *     href 可能是 "/"、"#"、"javascript:" 占位，真实 id 需从 data-cid / data-href /
+ *     onclick / 内嵌 <a> 兜底；全部失败再全页扫 /m<id>/，仍为空才报错并附节点结构。
+ *  4. 章节列表可能倒序，统一加 "c_" 前缀锁序，loadEp 里剥掉。
  *  4. 题材编号（/manga-list-<tag>-<status>-<sort>/）站点没有公开映射表，不硬编码；
  *     改从详情页题材链接实时解析出真实编号，点标签即可进对应分类。
  *  5. 站点是繁体页，搜索建议用繁体关键词；无付费章节、无章节锁。
@@ -27,7 +29,7 @@ const MB_IMG_CONC = 4;  // chapterimage 并发批数
 class MangabzSource extends ComicSource {
   name = "Mangabz";
   key = "mangabz";
-  version = "1.1.1";
+  version = "1.1.2";
   minAppVersion = "1.10.0";
   url = "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mangabz.js";
 
@@ -89,12 +91,116 @@ class MangabzSource extends ComicSource {
   _pathOf(href) {
     let h = this._s(href).trim();
     if (!h) return "";
-    h = h.replace(/^https?:\/\/[^\/]+/i, "");
+    h = h.replace(/^https?:\/\/[^\/]+/i, "").replace(/^\/\/[^\/]+/, "");
     const q = h.indexOf("?");
     if (q >= 0) h = h.slice(0, q);
     const f = h.indexOf("#");
     if (f >= 0) h = h.slice(0, f);
     return h;
+  }
+  /** 占位/无效链接：空、"/"、"#"、javascript:、mailto: 等 */
+  _badHref(href) {
+    const h = this._s(href).trim();
+    if (!h) return true;
+    if (h === "/" || h === "./" || h === "#" || h === "?") return true;
+    if (h.charAt(0) === "#") return true;
+    return /^(javascript|vbscript|mailto|tel|data):/i.test(h);
+  }
+  /** 从 href / data-* 值里抽章节 id：/m123/、/m123-p2/、?&m123、完整 URL 均可 */
+  _epIdOf(value) {
+    const raw = this._s(value).trim();
+    if (this._badHref(raw)) return "";
+    const path = this._pathOf(raw);
+    if (!path || path === "/") return "";
+    const m = path.match(/^\/?m(\d{1,12})(?:[-_][A-Za-z0-9_-]*)?\/?$/i) || path.match(/^\/?m(\d{1,12})\//i);
+    return m && m[1] ? m[1] : "";
+  }
+  _tagOf(el) {
+    if (!el) return "";
+    let t = "";
+    try { t = el.localName; } catch (e) { t = ""; }
+    if (!t) { try { t = el.tagName; } catch (e) { t = ""; } }
+    return this._s(t).toLowerCase();
+  }
+  /**
+   * 章节 id：href → data-href/data-url/data-link → data-cid（纯数字）→
+   * onclick 里的 /m<id> 或长数字 → 再向下一层找内嵌 <a>。
+   * 站点偶发把 href 写成 "/" 占位、真实地址藏在 data-* / onclick 里。
+   */
+  _epId(el) {
+    if (!el) return "";
+    const names = ["href", "data-href", "data-url", "data-link", "data-original", "data-src"];
+    for (let i = 0; i < names.length; i++) {
+      const id = this._epIdOf(this._attr(el, names[i]));
+      if (id) return id;
+    }
+    const cid = this._s(this._attr(el, "data-cid")).trim();
+    if (/^\d{1,12}$/.test(cid)) return cid;
+    const oc = this._s(this._attr(el, "onclick"));
+    if (oc) {
+      const m = oc.match(/\/m(\d{1,12})\b/i) || oc.match(/\b(\d{5,12})\b/);
+      if (m && m[1]) return m[1];
+    }
+    let inner = null;
+    try { inner = el.querySelector("a"); } catch (e) { inner = null; }
+    if (inner && inner !== el) {
+      const ins = ["href", "data-href", "data-url", "data-link"];
+      for (let i = 0; i < ins.length; i++) {
+        const id = this._epIdOf(this._attr(inner, ins[i]));
+        if (id) return id;
+      }
+      const icid = this._s(this._attr(inner, "data-cid")).trim();
+      if (/^\d{1,12}$/.test(icid)) return icid;
+    }
+    return "";
+  }
+  /** 章节名：节点自己是 <a> 取自身文本；否则取内嵌 <a> 文本，最后退整段文本 */
+  _epName(el) {
+    if (!el) return "";
+    if (this._tagOf(el) === "a") {
+      const t = this._text(el);
+      if (t) return t;
+    }
+    let inner = null;
+    try { inner = el.querySelector("a"); } catch (e) { inner = null; }
+    const it = this._text(inner);
+    return it || this._text(el);
+  }
+  /** 章节候选组：容器直接子 <a> → 容器内 <a> → 容器内 <li> → 全页 <a> */
+  _epGroups(doc) {
+    const groups = [];
+    const q = (sel) => {
+      let n = null;
+      try { n = doc.querySelectorAll(sel); } catch (e) { n = null; }
+      return n && typeof n.length === "number" && n.length ? n : null;
+    };
+    const add = (sel) => {
+      const n = q(sel);
+      if (n) groups.push({ sel: sel, nodes: n });
+    };
+    const boxes = ["#chapterlistload", "#chapterlist", ".detail-list", ".detail-chapter", ".chapter-list"];
+    for (let i = 0; i < boxes.length; i++) add(boxes[i] + " > a");
+    for (let i = 0; i < boxes.length; i++) add(boxes[i] + " a");
+    for (let i = 0; i < boxes.length; i++) add(boxes[i] + " li");
+    add("a"); // 最后兜底：全页扫 /m<id>/ 链接
+    return groups;
+  }
+  /** 报错用的节点摘要：标签 + href/class/id/data-cid + 文本 + innerHTML 截断 */
+  _nodeBrief(el) {
+    if (!el) return "（无节点）";
+    const bits = [];
+    const push = (k, v) => { if (v) bits.push(k + "=" + v); };
+    push("href", this._attr(el, "href"));
+    push("class", this._attr(el, "class"));
+    push("id", this._attr(el, "id"));
+    push("data-cid", this._attr(el, "data-cid"));
+    const txt = this._text(el);
+    if (txt) bits.push("text=" + txt.slice(0, 40));
+    let html = "";
+    try { html = this._s(el.outerHTML); } catch (e) { html = ""; }
+    if (!html) { try { html = this._s(el.innerHTML); } catch (e) { html = ""; } }
+    if (html) bits.push("html=" + html.replace(/\s+/g, " ").slice(0, 160));
+    return "<" + (this._tagOf(el) || "?") + (bits.length ? " " + bits.join(" ") : "") + ">";
   }
   /** 逐节点解析并吞掉单条异常，坏卡片不拖垮整页 */
   _collect(nodes, parseOne) {
@@ -599,13 +705,11 @@ class MangabzSource extends ComicSource {
         try { anchors = doc.querySelectorAll("a"); } catch (e) { anchors = null; }
         const aCount = anchors && typeof anchors.length === "number" ? anchors.length : 0;
 
-        /* 章节容器：站点把章节全部放进 #chapterlistload，子项即章节 <a>；
-           容器缺失时退回全页 <a> 扫描（老版本 / 镜像差异）。 */
-        let epNodes = null;
-        try { epNodes = doc.querySelectorAll("#chapterlistload a"); } catch (e) { epNodes = null; }
-        const hasBox = !!(epNodes && typeof epNodes.length === "number");
-        if (!hasBox || !epNodes.length) epNodes = anchors;
-        const epCount = epNodes && typeof epNodes.length === "number" ? epNodes.length : 0;
+        /* 章节容器：站点把章节放进 #chapterlistload（官方扩展取它的直接子元素）；
+           容器缺失时只走全页兜底（老版本 / 镜像差异）。 */
+        let boxNodes = null;
+        try { boxNodes = doc.querySelectorAll("#chapterlistload"); } catch (e) { boxNodes = null; }
+        const hasBox = !!(boxNodes && typeof boxNodes.length === "number" && boxNodes.length);
 
         /* 题材：靠 /manga-list-<tag>- 链接反查，编号实时记录，供 onClickTag 用 */
         const genres = [];
@@ -636,28 +740,43 @@ class MangabzSource extends ComicSource {
         const dm = body.match(/(\d{4}-\d{2}-\d{2})/);
         if (dm) updateTime = dm[1];
 
-        /* 章节：href 形如 /m<章节id>/（同话多页为 -p<N>）；站点可能倒序，按 id 大小判断后统一正序 */
+        /* 章节：容器（#chapterlistload 等）直接子 <a> → 容器内 <a> → <li> → 全页兜底，
+           逐组尝试，任一组解析出章节即采用；href 为占位符时再试 data-* / onclick / 内嵌链接 */
         const eps = [];
         const seenEp = {};
-        for (let i = 0; i < epCount; i++) {
-          const path = this._pathOf(this._attr(epNodes[i], "href"));
-          const em = path.match(/^\/m(\d+)(?:-p\d+|-\d+)?\/?$/);
-          if (!em || !em[1] || seenEp[em[1]]) continue;
-          const name = this._text(epNodes[i]);
-          if (!name) continue;
-          seenEp[em[1]] = 1;
-          eps.push({ id: em[1], name: name });
-          // 章节名自带页数「第1話（12P）」，记下来给图片接口算批数（页面无 IMAGE_COUNT 时兜底）
-          const pm = name.match(/[（(]\s*(\d+)\s*P\s*[）)]/i);
-          if (pm && pm[1]) this._epPages[em[1]] = this._num(pm[1], 0);
+        const groups = hasBox ? this._epGroups(doc) : [{ sel: "a（全页）", nodes: anchors }];
+        let epSource = "";
+        let firstNode = null;
+        let firstCount = 0;
+
+        for (let g = 0; g < groups.length && !eps.length; g++) {
+          const nodes = groups[g].nodes;
+          const cnt = nodes && typeof nodes.length === "number" ? nodes.length : 0;
+          if (cnt && !firstNode) {
+            firstNode = nodes[0];
+            firstCount = cnt;
+            epSource = groups[g].sel;
+          }
+          for (let i = 0; i < cnt; i++) {
+            const id = this._epId(nodes[i]);
+            if (!id || seenEp[id]) continue;
+            const name = this._epName(nodes[i]);
+            if (!name) continue;
+            seenEp[id] = 1;
+            eps.push({ id: id, name: name });
+            // 章节名自带页数「第1話（12P）」，记下来给图片接口算批数（页面无 IMAGE_COUNT 时兜底）
+            const pm = name.match(/[（(]\s*(\d+)\s*P\s*[）)]/i);
+            if (pm && pm[1]) this._epPages[id] = this._num(pm[1], 0);
+          }
+          if (eps.length) epSource = groups[g].sel;
         }
 
-        if (!eps.length && hasBox) {
-          // 容器在但没解析出章节 → 大概率是 href 形态变了，报出来方便定位
-          const sample = epCount ? this._attr(epNodes[0], "href") : "";
+        if (!eps.length) {
+          // 所有候选都解析不出章节 → 把首条节点的真实结构打进报错，便于一步定位
           throw new Error(
-            "Mangabz：章节页解析为空（#chapterlistload 有 " + epCount + " 个链接，首条 href=" +
-            (sample || "空") + "），章节链接格式可能已变更"
+            "Mangabz：章节页解析为空（" + (epSource || "无可用容器") + " 有 " + firstCount +
+            " 个候选节点）。首条 " + this._nodeBrief(firstNode) +
+            "；已尝试 href、data-href/data-url/data-cid、onclick 与全页兜底，章节链接格式可能已变更"
           );
         }
 

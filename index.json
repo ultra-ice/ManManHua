@@ -52,7 +52,7 @@
     "key": "mangabz",
     "fileName": "sources/mangabz.js",
     "url": "https://raw.githubusercontent.com/ultra-ice/ManManHua/main/sources/mangabz.js",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "description": "Mangabz（mangabz.com）繁体日漫在线源：最近更新、人气漫画、首页推荐，支持分类筛选、搜索、详情与章节阅读；章节图走 chapterimage.ashx（eval 打包脚本解包），图床校验 Referer。"
   }
 ]
